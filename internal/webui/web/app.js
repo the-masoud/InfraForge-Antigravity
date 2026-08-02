@@ -1,7 +1,7 @@
 const state = {
   servers: [], status: null, audit: [], monitors: [], jobs: [], approvals: [],
   actor: null, editing: null, query: "",
-  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null }
+  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, metricsRange: "24h", historyTable: false, historyRequest: null }
 };
 const $ = (selector) => document.querySelector(selector);
 const list = $("#server-list");
@@ -233,7 +233,10 @@ function openServerDetails(server, check = null) {
     services: null,
     failedServices: null,
     logs: null,
-    history: null
+    history: null,
+    metricsRange: "24h",
+    historyTable: false,
+    historyRequest: null
   };
   if (check) {
     state.details.server.lastCheckedAt = new Date().toISOString();
@@ -382,11 +385,65 @@ function logsMarkup(entries) {
     ${entries?.length ? `<div class="journal-list">${entries.map(item => `<article><time>${escapeHTML(formatDate(item.timestamp))}</time><code>${escapeHTML(item.service || "system")}</code><span class="journal-priority">${escapeHTML(item.priority || "")}</span><p>${escapeHTML(item.message)}</p></article>`).join("")}</div>` : `<div class="details-state compact">No safe journal entries matched this request.</div>`}`;
 }
 
+function getSeriesDataState(points, key) {
+  const samples = (Array.isArray(points) ? points : []).flatMap(point => {
+    const value = point?.[key];
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return [];
+    return [{ value: Number(value), timestamp: point.timestamp }];
+  });
+  if (samples.length === 0) return { state: "empty", samples };
+  if (samples.length === 1) return { state: "sparse", samples };
+  return { state: "ready", samples };
+}
+
+function metricChart(title, points, series, unit = "", color = "#82e3b5") {
+  const width = 640, height = 180, pad = 28;
+  const dataState = getSeriesDataState(points, series);
+  if (dataState.state === "empty") return `<article class="metric-chart"><h3>${escapeHTML(title)}</h3><div class="details-state compact">No monitoring data is available for this time range.</div></article>`;
+  if (dataState.state === "sparse") {
+    const sample = dataState.samples[0];
+    return `<article class="metric-chart"><h3>${escapeHTML(title)}</h3><div class="details-state compact"><strong>Only one sample is available. At least two samples are required to display a trend.</strong><small>${escapeHTML(formatDate(sample.timestamp))} · ${sample.value.toFixed(2)} ${escapeHTML(unit)}</small></div></article>`;
+  }
+  const values = dataState.samples.map(sample => sample.value);
+  const minimum = Math.min(0, ...values), maximum = Math.max(...values), span = Math.max(maximum - minimum, 1);
+  const path = key => points.map((point, index) => {
+    const value = point[key];
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
+    const x = pad + (points.length === 1 ? 0 : index * (width - pad * 2) / (points.length - 1));
+    const y = height - pad - ((Number(value) - minimum) / span) * (height - pad * 2);
+    return { x, y, value: Number(value), timestamp: point.timestamp };
+  });
+  const svgSeries = (key, stroke) => {
+    let open = false;
+    const coordinates = path(key);
+    const d = coordinates.map(item => { if (!item) { open = false; return ""; } const command = open ? "L" : "M"; open = true; return `${command}${item.x.toFixed(1)},${item.y.toFixed(1)}`; }).join(" ");
+    const dots = coordinates.filter(Boolean).map(item => `<circle cx="${item.x.toFixed(1)}" cy="${item.y.toFixed(1)}" r="2.5"><title>${escapeHTML(formatDate(item.timestamp))}: ${item.value.toFixed(2)} ${escapeHTML(unit)}</title></circle>`).join("");
+    return `<g style="color:${stroke}"><path d="${d}" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke"/>${dots}</g>`;
+  };
+  return `<article class="metric-chart"><h3>${escapeHTML(title)}</h3><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHTML(title)} historical chart">${svgSeries(series, color)}</svg><small>${minimum.toFixed(1)}–${maximum.toFixed(1)} ${escapeHTML(unit)}</small></article>`;
+}
+
 function historyMarkup(history) {
-  if (!history?.length) return `<div class="details-state">No monitoring history is available.</div>`;
-  return `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Checked</th><th>State</th><th>Latency</th><th>Disk</th><th>Hostname</th><th>Error</th></tr></thead><tbody>
-    ${history.map(item => `<tr><td>${escapeHTML(formatDate(item.checkedAt))}</td><td>${escapeHTML(item.state)}</td><td>${Number(item.latencyMs || 0)} ms</td><td>${item.diskPercent ? `${Number(item.diskPercent).toFixed(1)}%` : "—"}</td><td>${escapeHTML(item.hostname || "—")}</td><td class="danger-text">${escapeHTML(item.errorSummary || "")}</td></tr>`).join("")}
-  </tbody></table></div>`;
+  const points = history?.points || [];
+  const range = state.details.metricsRange || "24h";
+  const controls = `<div class="history-controls"><label>Time range <select id="metrics-range"><option value="1h">Last hour</option><option value="6h">Last 6 hours</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select></label><label class="debug-toggle"><input type="checkbox" id="history-table-toggle" ${state.details.historyTable ? "checked" : ""}> Table view</label></div>`;
+  if (!points.length) return `${controls}<div class="details-state">No monitoring history is available for this time range.</div>`;
+  const chartPoints = points.map(point => ({ ...point, memoryPercent: point.memoryTotalBytes ? point.memoryUsedBytes * 100 / point.memoryTotalBytes : null }));
+  const charts = `<div class="metrics-grid">
+    ${metricChart("CPU usage", chartPoints, "cpuPercent", "%")}
+    ${metricChart("Memory usage", chartPoints, "memoryPercent", "%")}
+    ${metricChart("Disk usage", chartPoints, "diskUsagePercent", "%")}
+    ${metricChart("Load average", chartPoints, "load1", "load", "#82e3b5")}
+    ${metricChart("SSH latency", chartPoints, "latencyMs", "ms", "#7fb6ef")}
+    ${metricChart("Network RX throughput", chartPoints, "networkRxBytesPerSecond", "B/s", "#82e3b5")}
+    ${metricChart("Network TX throughput", chartPoints, "networkTxBytesPerSecond", "B/s", "#e8b15b")}
+    ${metricChart("Failed services", chartPoints, "failedServices", "services", "#ef7f78")}
+  </div>`;
+  const table = `<div class="history-table-fallback" ${state.details.historyTable ? "" : "hidden"}><div class="details-table-scroll"><table class="details-table"><thead><tr><th>Collected</th><th>CPU</th><th>Memory</th><th>Load (1m)</th><th>Disk</th><th>Failed services</th><th>Latency</th></tr></thead><tbody>
+    ${points.map(item => `<tr><td>${escapeHTML(formatDate(item.timestamp))}</td><td>${Number(item.cpuPercent || 0).toFixed(1)}%</td><td>${formatBytes(item.memoryUsedBytes || 0)} / ${formatBytes(item.memoryTotalBytes || 0)}</td><td>${Number(item.load1 || 0).toFixed(2)}</td><td>${Number(item.diskUsagePercent || 0).toFixed(1)}%</td><td>${Number(item.failedServices || 0)}</td><td>${Number(item.latencyMs || 0)} ms</td></tr>`).join("")}
+  </tbody></table></div></div>`;
+  setTimeout(() => { const selector = $("#metrics-range"); if (selector) selector.value = range; }, 0);
+  return controls + charts + table;
 }
 
 function renderDetails() {
@@ -404,6 +461,7 @@ function renderDetails() {
 async function loadDetailsTab(tab, force = false) {
   const details = state.details;
   if (!details.server) return;
+	if (tab !== "history" && details.historyRequest) { details.historyRequest.abort(); details.historyRequest = null; }
   const serviceName = $("#service-filter")?.value.trim() || "";
   const selectedServiceState = $("#service-state")?.value || "all";
   const selectedServiceCategory = $("#service-category")?.value || "all";
@@ -442,8 +500,15 @@ async function loadDetailsTab(tab, force = false) {
       }
     } else if (tab === "history") {
       if (force || !details.history) {
-        const result = await api(`/api/servers/${details.server.id}/history?limit=100`);
-        details.history = result.history || [];
+		if (details.historyRequest) details.historyRequest.abort();
+		const controller = new AbortController();
+		details.historyRequest = controller;
+		const serverID = details.server.id;
+		const requestedRange = details.metricsRange || "24h";
+		const result = await api(`/api/servers/${serverID}/metrics?range=${encodeURIComponent(requestedRange)}`, { signal: controller.signal });
+		if (details.historyRequest !== controller || details.server?.id !== serverID || details.tab !== "history") return;
+		details.historyRequest = null;
+		details.history = result;
       }
     }
     renderDetails();
@@ -461,6 +526,7 @@ async function loadDetailsTab(tab, force = false) {
       if ($("#log-range")) $("#log-range").value = selectedLogRange;
     }
   } catch (error) {
+	if (error.name === "AbortError") return;
     detailsContent.innerHTML = detailError(error);
   }
 }
@@ -680,8 +746,20 @@ detailsDialog.addEventListener("click", event => {
     loadDetailsTab("logs", true);
   }
 });
+detailsDialog.addEventListener("change", event => {
+	if (event.target.matches("#metrics-range")) {
+		state.details.metricsRange = event.target.value;
+		state.details.history = null;
+		loadDetailsTab("history", true);
+	}
+	if (event.target.matches("#history-table-toggle")) {
+		state.details.historyTable = event.target.checked;
+		renderDetails();
+	}
+});
 detailsDialog.addEventListener("close", () => {
-  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null };
+	if (state.details.historyRequest) state.details.historyRequest.abort();
+  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, metricsRange: "24h", historyTable: false, historyRequest: null };
   detailsContent.innerHTML = `<div class="details-state">Select a server to load details.</div>`;
 });
 

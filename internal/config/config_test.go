@@ -27,12 +27,41 @@ var configEnvironment = []string{
 	"INFRAFORGE_TLS_KEY_FILE",
 	"INFRAFORGE_DATABASE_BUSY_TIMEOUT",
 	"INFRAFORGE_SHUTDOWN_TIMEOUT",
+	"INFRAFORGE_METRICS_INTERVAL",
 	"INFRAFORGE_MIGRATION_MODE",
 	"INFRAFORGE_MASTER_KEY",
 	"INFRAFORGE_ADMIN_TOKEN",
 	"INFRAFORGE_MCP_TOKEN",
 	"INFRAFORGE_API_TOKEN",
 	"INFRAFORGE_ALLOWED_NETWORKS",
+}
+
+func TestMetricsIntervalConfiguration(t *testing.T) {
+	clearConfigEnvironment(t)
+	if got := Defaults().MetricsInterval; got != time.Minute {
+		t.Fatalf("default metrics interval = %v, want 1m", got)
+	}
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(configPath, []byte(`metrics_interval = "2m"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INFRAFORGE_CONFIG", configPath)
+	t.Setenv("INFRAFORGE_METRICS_INTERVAL", "3m")
+
+	cfg, err := Load([]string{"--data-dir", dir, "--metrics-interval", "4m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MetricsInterval != 4*time.Minute {
+		t.Fatalf("CLI metrics interval = %v, want 4m", cfg.MetricsInterval)
+	}
+
+	if _, err := Load([]string{"--data-dir", dir, "--metrics-interval", "5s"}); err == nil ||
+		!strings.Contains(err.Error(), "metrics_interval") {
+		t.Fatalf("expected bounded metrics_interval error, got %v", err)
+	}
 }
 
 func clearConfigEnvironment(t *testing.T) {

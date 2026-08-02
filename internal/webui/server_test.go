@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/mcpserver"
@@ -75,6 +76,133 @@ func TestHTTPDashboardAndMCP(t *testing.T) {
 	}
 	if len(tools.Tools) != 16 {
 		t.Fatalf("HTTP MCP returned %d tools, want 16", len(tools.Tools))
+	}
+}
+
+func TestMetricHistoryEndpointReturnsOnlyRequestedServer(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("INFRAFORGE_MASTER_KEY", strings.Repeat("y", 32))
+	dataDir := t.TempDir()
+	credentialVault, err := vault.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := store.Open(ctx, dataDir, credentialVault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	create := func(name, host string) domain.Server {
+		item, createErr := repository.CreateServer(ctx, domain.ServerInput{
+			Name: name, Host: host, Port: 22, Username: "infra",
+			AuthType: domain.AuthPassword, Password: "test-only-password",
+		})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		return item
+	}
+	first := create("history-first", "127.0.0.1")
+	second := create("history-second", "127.0.0.2")
+	empty := create("history-empty", "127.0.0.3")
+	for _, sample := range []domain.MetricSample{
+		{ServerID: first.ID, Timestamp: time.Date(2026, 8, 2, 10, 0, 0, 0, time.UTC), CPUUsage: 11, LatencyMS: 7},
+		{ServerID: second.ID, Timestamp: time.Date(2026, 8, 2, 10, 1, 0, 0, time.UTC), CPUUsage: 99, LatencyMS: 8},
+	} {
+		if err := repository.InsertMetricSample(ctx, sample); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const adminToken = "history-admin-token-with-at-least-thirty-two-characters"
+	dashboard := webui.NewSecure(repository, sshx.New(repository), "test", webui.SecurityOptions{
+		AdminToken: adminToken,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	httpServer := httptest.NewServer(dashboard.Handler(http.NotFoundHandler()))
+	defer httpServer.Close()
+
+	getHistory := func(serverID int64) []domain.MetricSample {
+		request, requestErr := http.NewRequest(http.MethodGet,
+			httpServer.URL+"/api/servers/"+strconv.FormatInt(serverID, 10)+"/history?limit=100", nil)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		request.SetBasicAuth("admin", adminToken)
+		response, requestErr := http.DefaultClient.Do(request)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(response.Body)
+			t.Fatalf("metric history status=%d body=%s", response.StatusCode, body)
+		}
+		var payload struct {
+			History []domain.MetricSample `json:"history"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.History
+	}
+	history := getHistory(first.ID)
+	if len(history) != 1 || history[0].ServerID != first.ID || history[0].CPUUsage != 11 {
+		t.Fatalf("first server history = %+v", history)
+	}
+	if history := getHistory(empty.ID); len(history) != 0 {
+		t.Fatalf("empty server history = %+v", history)
+	}
+	if err := repository.InsertMetricSample(ctx, domain.MetricSample{
+		ServerID: first.ID, Timestamp: time.Date(2026, 8, 2, 10, 1, 0, 0, time.UTC),
+		CPUUsage: 21, MemoryUsed: 300, MemoryTotal: 1000, NetworkRX: 160, LatencyMS: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	metricsURL := httpServer.URL + "/api/servers/" + strconv.FormatInt(first.ID, 10) +
+		"/metrics?range=1h&start=2026-08-02T09:59:00Z&end=2026-08-02T10:02:00Z&limit=2"
+	request, err := http.NewRequest(http.MethodGet, metricsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.SetBasicAuth("admin", adminToken)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(response.Body)
+		t.Fatalf("metrics status=%d body=%s", response.StatusCode, body)
+	}
+	var metrics domain.MetricHistory
+	if err := json.NewDecoder(response.Body).Decode(&metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.ServerID != first.ID || metrics.Range != "custom" || len(metrics.Points) == 0 || metrics.RawSampleCount != 2 {
+		t.Fatalf("metric response = %+v", metrics)
+	}
+	if !metrics.From.Equal(time.Date(2026, 8, 2, 9, 59, 0, 0, time.UTC)) || !metrics.To.Equal(time.Date(2026, 8, 2, 10, 2, 0, 0, time.UTC)) {
+		t.Fatalf("metric boundaries = %s to %s", metrics.From, metrics.To)
+	}
+
+	unauthorized, _ := http.NewRequest(http.MethodGet, metricsURL, nil)
+	unauthorizedResponse, err := http.DefaultClient.Do(unauthorized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthorizedResponse.Body.Close()
+	if unauthorizedResponse.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized metrics status=%d", unauthorizedResponse.StatusCode)
+	}
+
+	invalid, _ := http.NewRequest(http.MethodGet, httpServer.URL+"/api/servers/"+strconv.FormatInt(first.ID, 10)+"/metrics?range=1h%27%20OR%201=1--", nil)
+	invalid.SetBasicAuth("admin", adminToken)
+	invalidResponse, err := http.DefaultClient.Do(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidResponse.Body.Close()
+	if invalidResponse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unsafe range status=%d, want 400", invalidResponse.StatusCode)
 	}
 }
 

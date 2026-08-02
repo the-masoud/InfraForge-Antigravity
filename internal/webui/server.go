@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
+	metricengine "github.com/infraforge/infraforge/internal/metrics"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
@@ -151,6 +153,7 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /api/monitors", s.createMonitor)
 	mux.HandleFunc("GET /api/monitors/{id}", s.getMonitor)
 	mux.HandleFunc("GET /api/servers/{id}/history", s.monitorHistory)
+	mux.HandleFunc("GET /api/servers/{id}/metrics", s.serverMetrics)
 	mux.HandleFunc("GET /api/jobs", s.listJobs)
 	mux.HandleFunc("POST /api/jobs", s.submitJob)
 	mux.HandleFunc("GET /api/job-runs/{id}", s.getJobRun)
@@ -648,6 +651,8 @@ type controlStore interface {
 	GetMonitor(context.Context, int64) (domain.Monitor, error)
 	CreateMonitor(context.Context, domain.Monitor) (domain.Monitor, error)
 	MonitoringHistory(context.Context, int64, int64, int) ([]domain.MonitoringPoint, error)
+	ListMetricSamples(context.Context, int64, int64, int) ([]domain.MetricSample, error)
+	MetricSamplesBetween(context.Context, int64, time.Time, time.Time, int) ([]domain.MetricSample, error)
 	ListJobs(context.Context, int) ([]domain.Job, error)
 	SubmitJob(context.Context, domain.Actor, string, string, int64, domain.JobSpec, string) (domain.Job, domain.JobRun, error)
 	ConfigureJobSchedule(context.Context, int64, string, string, string) (domain.Job, error)
@@ -1003,7 +1008,7 @@ func (s *Server) monitorHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.MonitoringHistory(r.Context(), serverID, after, queryLimit(r))
+	items, err := controls.ListMetricSamples(r.Context(), serverID, after, queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "history_read_failed", "could not read monitoring history")
 		return
@@ -1013,6 +1018,115 @@ func (s *Server) monitorHistory(w http.ResponseWriter, r *http.Request) {
 		next = items[len(items)-1].ID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"history": items, "nextCursor": next})
+}
+
+func (s *Server) serverMetrics(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	serverID, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	query, err := parseMetricHistoryQuery(r.URL.Query(), time.Now().UTC())
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_metrics_range", err.Error())
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	samples, err := controls.MetricSamplesBetween(r.Context(), serverID, query.from, query.to, 50001)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "metrics_read_failed", "could not read metric history")
+		return
+	}
+	if len(samples) > 50000 {
+		writeAPIError(w, http.StatusRequestEntityTooLarge, "metrics_history_too_dense", "metric history is too dense for this range")
+		return
+	}
+	points := metricengine.AggregateHistory(samples, query.from, query.to, query.bucket, query.maxPoints)
+	writeJSON(w, http.StatusOK, domain.MetricHistory{
+		ServerID: serverID, Range: query.label, From: query.from, To: query.to,
+		BucketSeconds: int64(query.bucket / time.Second), Points: points, RawSampleCount: len(samples),
+		Units: map[string]string{
+			"cpuPercent": "percent", "memoryUsedBytes": "bytes", "memoryTotalBytes": "bytes",
+			"diskUsagePercent": "percent", "load1": "load", "load5": "load", "load15": "load",
+			"failedServices": "count", "latencyMs": "milliseconds",
+			"networkRxBytesPerSecond": "bytes/second", "networkTxBytesPerSecond": "bytes/second",
+		},
+		Aggregation: map[string]string{
+			"cpuPercent": "average; minimum and maximum included", "memoryUsedBytes": "average",
+			"memoryTotalBytes": "latest", "diskUsagePercent": "average; minimum and maximum included",
+			"load": "average", "failedServices": "latest", "latencyMs": "average; minimum and maximum included",
+			"networkThroughput": "average rate from consecutive cumulative counters; resets are missing",
+		},
+	})
+}
+
+type metricHistoryQuery struct {
+	label     string
+	from, to  time.Time
+	bucket    time.Duration
+	maxPoints int
+}
+
+func parseMetricHistoryQuery(values url.Values, now time.Time) (metricHistoryQuery, error) {
+	ranges := map[string]struct {
+		duration time.Duration
+		points   int
+	}{
+		"1h": {time.Hour, 60}, "6h": {6 * time.Hour, 120}, "24h": {24 * time.Hour, 144},
+		"7d": {7 * 24 * time.Hour, 168}, "30d": {30 * 24 * time.Hour, 180},
+	}
+	label := strings.TrimSpace(values.Get("range"))
+	if label == "" {
+		label = "24h"
+	}
+	selected, valid := ranges[label]
+	if !valid {
+		return metricHistoryQuery{}, errors.New("range must be 1h, 6h, 24h, 7d, or 30d")
+	}
+	from, to := now.Add(-selected.duration), now
+	startValue, endValue := strings.TrimSpace(values.Get("start")), strings.TrimSpace(values.Get("end"))
+	if (startValue == "") != (endValue == "") {
+		return metricHistoryQuery{}, errors.New("start and end must be supplied together")
+	}
+	if startValue != "" {
+		var err error
+		from, err = time.Parse(time.RFC3339, startValue)
+		if err != nil {
+			return metricHistoryQuery{}, errors.New("start must be an RFC3339 timestamp")
+		}
+		to, err = time.Parse(time.RFC3339, endValue)
+		if err != nil {
+			return metricHistoryQuery{}, errors.New("end must be an RFC3339 timestamp")
+		}
+		from, to, label = from.UTC(), to.UTC(), "custom"
+		if !to.After(from) || to.Sub(from) > 30*24*time.Hour {
+			return metricHistoryQuery{}, errors.New("custom range must be positive and no longer than 30 days")
+		}
+		if to.After(now.Add(5 * time.Minute)) {
+			return metricHistoryQuery{}, errors.New("end cannot be in the future")
+		}
+	}
+	maxPoints := selected.points
+	if value := strings.TrimSpace(values.Get("limit")); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 2 || parsed > 500 {
+			return metricHistoryQuery{}, errors.New("limit must be between 2 and 500")
+		}
+		if parsed < maxPoints || label == "custom" {
+			maxPoints = parsed
+		}
+	}
+	duration := to.Sub(from)
+	bucketSeconds := int64(math.Ceil(duration.Seconds() / float64(maxPoints)))
+	if bucketSeconds < 1 {
+		bucketSeconds = 1
+	}
+	return metricHistoryQuery{label: label, from: from.UTC(), to: to.UTC(), bucket: time.Duration(bucketSeconds) * time.Second, maxPoints: maxPoints}, nil
 }
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {

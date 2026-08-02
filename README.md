@@ -50,12 +50,14 @@ and MCP access.
 
 ## 2. Current implementation status
 
-The current application version is `0.2.0`. The SQLite schema version is `4`.
+The current application version is `0.2.0`. The SQLite schema version is `5`.
 
 ### Implemented
 
 - One Go executable containing the web UI, HTTP API, MCP server, scheduler, and
   migrations.
+- Independent lease-controlled background metrics collection with immutable
+  SQLite samples for every enabled managed server.
 - SQLite in WAL mode with foreign keys, busy timeout, integrity checks, and
   verified forward-only migrations.
 - Existing prototype database adoption without destroying server, credential,
@@ -409,6 +411,7 @@ tls_key_file = ""
 allowed_networks = "127.0.0.0/8,::1/128"
 database_busy_timeout = "5s"
 shutdown_timeout = "10s"
+metrics_interval = "60s"
 migration_mode = "auto"
 ```
 
@@ -428,6 +431,7 @@ migration_mode = "auto"
 | `INFRAFORGE_ALLOWED_NETWORKS` | Comma-separated client CIDRs |
 | `INFRAFORGE_DATABASE_BUSY_TIMEOUT` | Positive bounded duration |
 | `INFRAFORGE_SHUTDOWN_TIMEOUT` | Positive bounded duration |
+| `INFRAFORGE_METRICS_INTERVAL` | Background sample interval; default `60s`, allowed `10s` to `24h` |
 | `INFRAFORGE_MIGRATION_MODE` | `auto` or `manual` |
 | `INFRAFORGE_MASTER_KEY` | 32 raw bytes or base64 for 32 bytes |
 | `INFRAFORGE_MCP_TOKEN` | Deprecated token imported once as a 30-day legacy service token |
@@ -1088,18 +1092,59 @@ to validate the export against a configured real server. The test builds the
 same report used by the HTTP handler, keeps decrypted SSH material only in
 memory, and verifies that credentials and private-key markers are absent.
 
-### Phase 2 metrics architecture boundary
+### Phase 2A metrics collection engine
 
-Historical metrics are intentionally not implemented yet. Phase 2 should treat
-the existing typed `ServerStatus` snapshot as collector input, normalize only
-numeric time-series fields into immutable timestamped samples, and keep verbose
-process, service, and log payloads out of metric rows. A scheduler-owned
-collector should write through a dedicated history repository, while charts
-read bounded/downsampled ranges and alerts evaluate persisted samples through
-the existing alert service. Retention migrations, aggregation intervals,
-sampling leases, chart APIs, and threshold/state-transition rules should be
-added together as the next immutable migration rather than extending live SSH
-handlers with database writes.
+InfraForge runs a background collector independently of the UI. It obtains a
+SQLite scheduler lease, immediately samples every enabled managed server, and
+then repeats at `metrics_interval` (60 seconds by default). Collection uses the
+existing read-only SSH account and typed, allowlisted observability commands;
+it does not require or attempt sudo. Work is bounded by per-server timeouts and
+limited concurrency, so an unavailable server cannot block the entire cycle.
+
+Each successful collection writes one immutable row to `metrics_samples` with
+the UTC timestamp, CPU percentage, memory used/total, swap used, 1/5/15-minute
+load averages, highest utilization percentage among real filesystems, summed
+interface RX/TX byte counters, failed systemd-service count, and SSH latency.
+Verbose process, service, log, credential, and command-output data is never
+stored in metric rows. Network values are cumulative host counters, not rates;
+future range queries can calculate rates from adjacent samples.
+
+Configure the interval in TOML with `metrics_interval = "60s"`, through
+`INFRAFORGE_METRICS_INTERVAL`, or with `--metrics-interval 60s`. Values from 10
+seconds through 24 hours are accepted. CLI settings override environment and
+TOML settings as with other configuration.
+
+Phase 2A deliberately delivered no chart API, UI charts, alert evaluation,
+notifications, aggregation, or AI analysis. Phase 2B adds only the bounded
+history API and charts on top of those samples.
+
+### Phase 2B historical metrics API and charts
+
+Authenticated users with `jobs.read` can query bounded history with
+`GET /api/servers/{id}/metrics`. Named ranges are `1h`, `6h`, `24h`, `7d`, and
+`30d`; custom RFC3339 `start` and `end` values are accepted together up to 30
+days. The optional `limit` is restricted to 2–500 points. Responses use UTC
+timestamps and carry an explicit units map; the UI converts timestamps to the
+browser's local time.
+
+The default downsampling targets are approximately 60 points for one hour, 120
+for six hours, 144 for 24 hours, 168 for seven days, and 180 for 30 days. CPU,
+memory used, disk usage, load, and latency are averaged per bucket. CPU, disk,
+and latency also expose bucket minima and maxima. Memory total and failed
+service count use the latest value in each bucket. Network RX/TX are converted
+from cumulative counters to bytes per second before aggregation. Zero-duration
+intervals and counter decreases caused by reboot, reset, or rollover are
+returned as missing gaps rather than false zero traffic.
+
+History SQL is parameterized, server-scoped, timestamp-bounded, capped at
+50,000 source rows, and uses the existing
+`idx_metrics_samples_server_time(server_id, timestamp)` index. No samples are
+deleted. At a 60-second interval, one server produces 525,600 rows per year;
+allow roughly 75–150 MB per server-year including SQLite/index overhead,
+depending on timestamp and page utilization. A future approved retention phase
+should keep recent raw samples, persist hourly/daily rollups, verify backups,
+and only then remove expired raw rows. Phase 2B does not implement retention,
+alerts, notifications, remediation, or AI analysis.
 
 Metrics collection ignores virtual loop devices and tracks real storage
 filesystems only. The shared storage policy excludes `/dev/loop*`, `squashfs`,
@@ -1139,7 +1184,7 @@ Startup order:
 7. Open SQLite with WAL, foreign keys, and busy timeout.
 8. inspect/apply migrations.
 9. Run integrity checks.
-10. Initialize identity, policy, repositories, SSH, and scheduler.
+10. Initialize identity, policy, repositories, SSH, jobs, and metrics collector.
 11. Mark readiness true.
 12. Start HTTP/MCP listeners.
 

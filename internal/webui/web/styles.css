@@ -177,11 +177,20 @@ textarea { resize: vertical; min-height: 76px; }
 .toast.show { transform: translateY(0); opacity: 1; }
 .toast.error { color: #ffc1bd; border-color: rgba(239,127,120,.3); }
 
-.server-details-dialog { width: min(1080px, calc(100% - 30px)); }
-.details-shell { display: flex; flex-direction: column; max-height: calc(100vh - 32px); }
+.server-details-dialog {
+  width: min(1080px, calc(100% - 30px)); height: min(760px, calc(100vh - 32px));
+  height: min(760px, calc(100dvh - 32px)); overflow: hidden;
+}
+.observability-modal {
+  display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0;
+  overflow: hidden;
+}
+.observability-header, .observability-footer { flex: none; }
 .details-subtitle { color: var(--muted); font: 12px/1.4 ui-monospace, monospace; margin: 8px 0 0; }
-.details-tabs {
-  display: flex; gap: 3px; padding: 10px 18px; overflow-x: auto;
+.observability-tabs {
+  position: relative; z-index: 2; display: flex; flex: none; align-items: center; gap: 3px;
+  height: auto; min-height: 50px;
+  padding: 10px 18px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
   border-bottom: 1px solid var(--line); background: rgba(0,0,0,.12);
 }
 .details-tab {
@@ -190,7 +199,11 @@ textarea { resize: vertical; min-height: 76px; }
 }
 .details-tab:hover, .details-tab.active { color: var(--text); background: rgba(130,227,181,.09); }
 .details-tab.active { color: var(--mint); }
-.details-content { min-height: 390px; padding: 24px; overflow: auto; }
+.observability-content {
+  position: relative; z-index: 1; flex: 1 1 auto; min-width: 0; min-height: 0; padding: 24px;
+  overflow-x: auto; overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .details-state {
   min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 10px; color: var(--muted); text-align: center; border: 1px dashed var(--line); border-radius: 10px;
@@ -264,6 +277,16 @@ textarea { resize: vertical; min-height: 76px; }
 .journal-list code { color: var(--mint); overflow: hidden; text-overflow: ellipsis; }
 .journal-list p { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .journal-priority { color: var(--amber); }
+.history-controls { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.history-controls label { color: var(--muted); font-size: 10px; }
+.history-controls select { display: block; width: 190px; margin-top: 7px; }
+.metrics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.metric-chart { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: rgba(0,0,0,.1); }
+.metric-chart h3 { margin: 0 0 9px; font-size: 12px; }
+.metric-chart svg { display: block; width: 100%; height: auto; max-height: 190px; overflow: visible; }
+.metric-chart circle { fill: currentColor; stroke: #111d1b; stroke-width: 1; }
+.metric-chart small { color: var(--muted); font-size: 9px; }
+.history-table-fallback { margin-top: 16px; }
 
 @media (max-width: 900px) {
   .operations-grid { grid-template-columns: 1fr; gap: 0; }
@@ -288,6 +311,7 @@ textarea { resize: vertical; min-height: 76px; }
   .details-toolbar { grid-template-columns: 1fr 1fr; }
   .journal-list article { grid-template-columns: 1fr auto; }
   .journal-list p { grid-column: 1 / -1; }
+	.metrics-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 620px) {
   .topbar { padding: 0 18px; }
@@ -309,7 +333,9 @@ textarea { resize: vertical; min-height: 76px; }
   .audit-time { display: none; }
   .form-grid { grid-template-columns: 1fr; }
   .form-grid label { grid-column: 1 !important; }
-  .details-content { padding: 15px; min-height: 360px; }
+  .server-details-dialog { width: calc(100% - 16px); height: calc(100vh - 16px); height: calc(100dvh - 16px); }
+  .observability-tabs { min-height: 50px; padding: 8px 12px; }
+  .observability-content { padding: 15px; }
   .overview-grid { grid-template-columns: 1fr; }
   .overview-grid article.wide { grid-column: 1; }
   .details-toolbar { grid-template-columns: 1fr; }

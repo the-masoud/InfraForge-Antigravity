@@ -21,6 +21,7 @@ import (
 	"github.com/infraforge/infraforge/internal/jobs"
 	"github.com/infraforge/infraforge/internal/logsafe"
 	"github.com/infraforge/infraforge/internal/mcpserver"
+	"github.com/infraforge/infraforge/internal/metrics"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
@@ -120,6 +121,8 @@ func runHTTP(args []string) error {
 	if err := scheduler.Start(ctx); err != nil {
 		return fmt.Errorf("start scheduler: %w", err)
 	}
+	metricsCollector := metrics.New(repository, sshManager, logger, cfg.MetricsInterval)
+	metricsCollector.Start(ctx)
 	readiness.set(true, "")
 
 	mcpHTTP := mcp.NewStreamableHTTPHandler(func(request *http.Request) *mcp.Server {
@@ -180,8 +183,12 @@ func runHTTP(args []string) error {
 		logger.Info("shutting down InfraForge")
 		httpErr := httpServer.Shutdown(shutdownCtx)
 		schedulerErr := scheduler.Stop(shutdownCtx)
+		metricsErr := metricsCollector.Stop(shutdownCtx)
 		if httpErr != nil {
 			return httpErr
+		}
+		if metricsErr != nil {
+			return metricsErr
 		}
 		return schedulerErr
 	case serveErr := <-errorsChannel:
@@ -622,6 +629,7 @@ Common options:
   --allowed-networks 127.0.0.0/8,::1/128
   --database-busy-timeout 5s
   --shutdown-timeout 10s
+	--metrics-interval 1m
   --migration-mode auto|manual
 
 Secrets:

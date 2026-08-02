@@ -57,6 +57,20 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 		"/report",
 		"data-show-failed-services",
 		"Server report exported.",
+		"/metrics?range=",
+		"new AbortController()",
+		`error.name === "AbortError"`,
+		"details.historyRequest.abort()",
+		"metrics-range",
+		"metricChart(",
+		"No monitoring history is available for this time range.",
+		"history-table-toggle",
+		"history-table-fallback",
+		"getSeriesDataState(",
+		"No monitoring data is available for this time range.",
+		"Only one sample is available. At least two samples are required to display a trend.",
+		"Network RX throughput",
+		"Network TX throughput",
 	} {
 		if !strings.Contains(string(script), required) {
 			t.Fatalf("embedded UI is missing sensitive-data cleanup %q", required)
@@ -88,5 +102,46 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 		if !strings.Contains(string(page), `data-details-tab="`+tab+`"`) {
 			t.Fatalf("server details UI is missing %q tab", tab)
 		}
+	}
+}
+
+func TestServerDetailsLayoutKeepsTabsOutsideScrollableContent(t *testing.T) {
+	stylesheet, err := fs.ReadFile(assets, "web/styles.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(stylesheet)
+	for _, rule := range []string{
+		".observability-modal {",
+		"display: flex; flex-direction: column; width: 100%; height: 100%;",
+		".observability-header, .observability-footer { flex: none; }",
+		".observability-tabs {",
+		"height: auto; min-height: 50px;",
+		".observability-content {",
+		"flex: 1 1 auto; min-width: 0; min-height: 0;",
+		"overflow-x: auto; overflow-y: auto;",
+	} {
+		if !strings.Contains(css, rule) {
+			t.Fatalf("server details layout is missing %q", rule)
+		}
+	}
+
+	page, err := fs.ReadFile(assets, "web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(page)
+	detailsStart := strings.Index(html, `id="server-details-dialog"`)
+	if detailsStart < 0 {
+		t.Fatal("server details dialog is missing")
+	}
+	html = html[detailsStart:]
+	modal := strings.Index(html, `<div class="observability-modal">`)
+	header := strings.Index(html, `<header class="dialog-header observability-header">`)
+	tabs := strings.Index(html, `<nav class="observability-tabs"`)
+	content := strings.Index(html, `<div class="observability-content"`)
+	footer := strings.Index(html, `<footer class="dialog-footer observability-footer">`)
+	if modal < 0 || header < modal || tabs < header || content < tabs || footer < content {
+		t.Fatal("server details header, tabs, content, and footer must remain separate ordered layout regions")
 	}
 }

@@ -39,6 +39,7 @@ type Config struct {
 	AllowedNetworks     string
 	DatabaseBusyTimeout time.Duration
 	ShutdownTimeout     time.Duration
+	MetricsInterval     time.Duration
 	MigrationMode       string
 	MasterKeyPresent    bool
 	AdminTokenPresent   bool
@@ -58,6 +59,7 @@ type fileConfig struct {
 	AllowedNetworks     string `toml:"allowed_networks"`
 	DatabaseBusyTimeout string `toml:"database_busy_timeout"`
 	ShutdownTimeout     string `toml:"shutdown_timeout"`
+	MetricsInterval     string `toml:"metrics_interval"`
 	MigrationMode       string `toml:"migration_mode"`
 }
 
@@ -80,6 +82,7 @@ func Defaults() Config {
 		AllowedNetworks:     "127.0.0.0/8,::1/128",
 		DatabaseBusyTimeout: 5 * time.Second,
 		ShutdownTimeout:     10 * time.Second,
+		MetricsInterval:     60 * time.Second,
 		MigrationMode:       MigrationAuto,
 	}
 }
@@ -151,6 +154,9 @@ func Validate(cfg Config) error {
 	}
 	if cfg.ShutdownTimeout < time.Second || cfg.ShutdownTimeout > 5*time.Minute {
 		return errors.New("shutdown_timeout must be between 1s and 5m")
+	}
+	if cfg.MetricsInterval < 10*time.Second || cfg.MetricsInterval > 24*time.Hour {
+		return errors.New("metrics_interval must be between 10s and 24h")
 	}
 	host, port, err := net.SplitHostPort(cfg.Listen)
 	if err != nil || port == "" {
@@ -265,6 +271,7 @@ tls_key_file = %q
 allowed_networks = %q
 database_busy_timeout = %q
 shutdown_timeout = %q
+metrics_interval = %q
 migration_mode = %q
 master_key = %q
 admin_token = %q
@@ -272,7 +279,7 @@ mcp_token = %q
 `,
 		cfg.Mode, cfg.ConfigFile, cfg.DataDir, cfg.Listen, cfg.ExternalURL,
 		cfg.LogLevel, cfg.LogFormat, cfg.TLSCertFile, cfg.TLSKeyFile,
-		cfg.AllowedNetworks, cfg.DatabaseBusyTimeout.String(), cfg.ShutdownTimeout.String(),
+		cfg.AllowedNetworks, cfg.DatabaseBusyTimeout.String(), cfg.ShutdownTimeout.String(), cfg.MetricsInterval.String(),
 		cfg.MigrationMode, masterKey, adminToken, mcpToken)
 }
 
@@ -335,6 +342,12 @@ func applyFile(cfg *Config, path string, explicit bool, externalSpecified *bool)
 			return err
 		}
 	}
+	if metadata.IsDefined("metrics_interval") {
+		cfg.MetricsInterval, err = parseDuration("metrics_interval", file.MetricsInterval)
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -371,6 +384,13 @@ func applyEnvironment(cfg *Config, externalSpecified *bool) error {
 		}
 		cfg.ShutdownTimeout = duration
 	}
+	if value := strings.TrimSpace(os.Getenv("INFRAFORGE_METRICS_INTERVAL")); value != "" {
+		duration, err := parseDuration("INFRAFORGE_METRICS_INTERVAL", value)
+		if err != nil {
+			return err
+		}
+		cfg.MetricsInterval = duration
+	}
 	return nil
 }
 
@@ -389,6 +409,7 @@ func applyFlags(cfg *Config, args []string, externalSpecified *bool) error {
 	flags.StringVar(&cfg.AllowedNetworks, "allowed-networks", cfg.AllowedNetworks, "comma-separated client CIDRs")
 	flags.DurationVar(&cfg.DatabaseBusyTimeout, "database-busy-timeout", cfg.DatabaseBusyTimeout, "SQLite busy timeout")
 	flags.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown timeout")
+	flags.DurationVar(&cfg.MetricsInterval, "metrics-interval", cfg.MetricsInterval, "background metrics collection interval")
 	flags.StringVar(&cfg.MigrationMode, "migration-mode", cfg.MigrationMode, "auto or manual")
 	if err := flags.Parse(args); err != nil {
 		return err

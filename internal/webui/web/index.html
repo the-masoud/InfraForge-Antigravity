@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>InfraForge · Server control</title>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=observability-layout-3">
 </head>
-<body>
+<body data-ui-build="observability-layout-v4">
   <div class="ambient ambient-one"></div>
   <div class="ambient ambient-two"></div>
   <header class="topbar">
@@ -125,8 +125,8 @@
   </dialog>
 
   <dialog id="server-details-dialog" class="server-details-dialog">
-    <div class="details-shell">
-      <header class="dialog-header">
+    <div class="observability-modal">
+      <header class="dialog-header observability-header">
         <div>
           <p class="eyebrow">SERVER OBSERVABILITY</p>
           <h2 id="details-title">Server details</h2>
@@ -134,7 +134,7 @@
         </div>
         <button class="dialog-close" type="button" data-details-close aria-label="Close">×</button>
       </header>
-      <nav class="details-tabs" aria-label="Server detail sections">
+      <nav class="observability-tabs" aria-label="Server detail sections">
         <button class="details-tab active" data-details-tab="overview">Overview</button>
         <button class="details-tab" data-details-tab="hardware">Hardware</button>
         <button class="details-tab" data-details-tab="storage">Storage</button>
@@ -143,10 +143,10 @@
         <button class="details-tab" data-details-tab="logs">Logs</button>
         <button class="details-tab" data-details-tab="history">Monitoring history</button>
       </nav>
-      <section class="details-content" id="details-content" aria-live="polite">
+      <div class="observability-content" id="details-content" aria-live="polite">
         <div class="details-state">Select a server to load details.</div>
-      </section>
-      <footer class="dialog-footer">
+      </div>
+      <footer class="dialog-footer observability-footer">
         <button class="button button-quiet" type="button" data-export-report>Export Report</button>
         <button class="button button-quiet" type="button" data-details-refresh>Refresh current section</button>
         <button class="button button-primary" type="button" data-details-close>Close</button>
