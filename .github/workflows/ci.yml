@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - run: go test ./...
+      - run: go vet ./...
+      - run: go build -trimpath ./cmd/infraforge
+
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - run: go test -race ./...
+
+  vulnerability-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - run: govulncheck ./...
+
+  linux-ssh-sftp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - name: Start disposable SSH server
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client_key"
+          sudo install -d -m 0755 /run/sshd
+          sudo install -d -o "$USER" -g "$USER" -m 0700 "$RUNNER_TEMP/authorized"
+          cp "$RUNNER_TEMP/client_key.pub" "$RUNNER_TEMP/authorized/authorized_keys"
+          chmod 0600 "$RUNNER_TEMP/authorized/authorized_keys"
+          sudo sh -c "printf '%s\n' \
+            'Port 22222' \
+            'ListenAddress 127.0.0.1' \
+            'PasswordAuthentication no' \
+            'PubkeyAuthentication yes' \
+            'AuthorizedKeysFile $RUNNER_TEMP/authorized/authorized_keys' \
+            'StrictModes no' \
+            'PermitRootLogin no' \
+            'Subsystem sftp internal-sftp' > /tmp/infraforge-sshd_config"
+          sudo /usr/sbin/sshd -f /tmp/infraforge-sshd_config
+          echo "INFRAFORGE_TEST_SSH_HOST=127.0.0.1" >> "$GITHUB_ENV"
+          echo "INFRAFORGE_TEST_SSH_PORT=22222" >> "$GITHUB_ENV"
+          echo "INFRAFORGE_TEST_SSH_USER=$USER" >> "$GITHUB_ENV"
+          echo "INFRAFORGE_TEST_SSH_PRIVATE_KEY_FILE=$RUNNER_TEMP/client_key" >> "$GITHUB_ENV"
+      - run: go test ./internal/sshx -run '^TestLinuxSSHIntegration$' -count=1 -v

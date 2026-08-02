@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>InfraForge · Server control</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="ambient ambient-one"></div>
+  <div class="ambient ambient-two"></div>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="InfraForge home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48"><path d="M9 12.5 24 4l15 8.5v17L24 44 9 35.5z"/><path class="brand-cut" d="m17 17 7-4 7 4v8l-7 4-7-4z"/><path class="brand-line" d="M24 29v15M31 25l8 4.5M17 25l-8 4.5"/></svg>
+      </span>
+      <span><strong>InfraForge</strong><small>SERVER CONTROL</small></span>
+    </a>
+    <div class="service-state"><span class="pulse"></span><span>Control plane online</span><code id="version">—</code></div>
+  </header>
+
+  <section class="auth-shell" id="auth-shell">
+    <form class="auth-card" id="login-form">
+      <p class="eyebrow">SECURE ADMIN ACCESS</p>
+      <h1>Sign in to InfraForge</h1>
+      <p>Use your local InfraForge username and password.</p>
+      <label><span>Username</span><input name="username" autocomplete="username" required></label>
+      <label><span>Password</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <div class="form-error" id="login-error" hidden></div>
+      <button class="button button-primary" type="submit">Sign in</button>
+    </form>
+  </section>
+
+  <main id="application" hidden>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">LOCAL CONTROL PLANE</p>
+        <h1>Your fleet, ready for<br><em>agent-assisted operations.</em></h1>
+        <p class="hero-copy">Keep SSH access in one encrypted vault. Inspect health here, then let MCP-compatible agents work through guarded tools.</p>
+      </div>
+      <button class="button button-primary" id="add-server">
+        <span aria-hidden="true">＋</span> Add server
+      </button>
+    </section>
+
+    <section class="stats" aria-label="Fleet status">
+      <article><span class="stat-icon neutral">⌁</span><div><small>MANAGED</small><strong id="stat-total">0</strong></div></article>
+      <article><span class="stat-icon green">●</span><div><small>ONLINE</small><strong id="stat-online">0</strong></div></article>
+      <article><span class="stat-icon red">●</span><div><small>OFFLINE</small><strong id="stat-offline">0</strong></div></article>
+      <article><span class="stat-icon amber">●</span><div><small>UNCHECKED</small><strong id="stat-unknown">0</strong></div></article>
+      <article class="endpoint-stat"><div><small>MCP ENDPOINT</small><code id="mcp-endpoint">/mcp</code></div><button class="icon-button" id="copy-endpoint" title="Copy endpoint">⧉</button></article>
+    </section>
+
+    <section class="panel fleet-panel">
+      <div class="panel-header">
+        <div><p class="eyebrow">INVENTORY</p><h2>Managed servers</h2></div>
+        <div class="panel-actions">
+          <label class="search"><span>⌕</span><input id="search" type="search" placeholder="Search name, IP, tag…"></label>
+          <button class="button button-quiet" id="refresh">↻ Refresh</button>
+        </div>
+      </div>
+      <div id="server-list" class="server-list" aria-live="polite"></div>
+      <div id="empty-state" class="empty-state" hidden>
+        <span class="empty-glyph">⌬</span>
+        <h3>No servers in the forge</h3>
+        <p>Add your first Linux server. Its credentials will be encrypted before they reach SQLite.</p>
+        <button class="button button-primary" id="empty-add">Add first server</button>
+      </div>
+    </section>
+
+    <section class="panel activity-panel">
+      <div class="panel-header">
+        <div><p class="eyebrow">AUDIT TRAIL</p><h2>Recent activity</h2></div>
+        <span class="subtle">No command output or credentials are recorded</span>
+      </div>
+      <div id="audit-list" class="audit-list"></div>
+    </section>
+
+    <section class="operations-grid">
+      <article class="panel">
+        <div class="panel-header"><div><p class="eyebrow">MONITORING</p><h2>Health monitors</h2></div></div>
+        <div class="compact-list" id="monitor-list"><p class="subtle">No monitors configured.</p></div>
+      </article>
+      <article class="panel">
+        <div class="panel-header"><div><p class="eyebrow">DURABLE WORK</p><h2>Recent jobs</h2></div></div>
+        <div class="compact-list" id="job-list"><p class="subtle">No jobs submitted.</p></div>
+      </article>
+      <article class="panel">
+        <div class="panel-header"><div><p class="eyebrow">HUMAN CONTROL</p><h2>Approval inbox</h2></div></div>
+        <div class="compact-list" id="approval-list"><p class="subtle">No pending approvals.</p></div>
+      </article>
+    </section>
+  </main>
+
+  <dialog id="server-dialog">
+    <form method="dialog" id="server-form">
+      <header class="dialog-header">
+        <div><p class="eyebrow">SSH CONNECTION</p><h2 id="dialog-title">Add server</h2></div>
+        <button class="dialog-close" type="button" data-dialog-close aria-label="Close">×</button>
+      </header>
+      <div class="form-grid">
+        <label class="wide"><span>Display name</span><input name="name" required maxlength="80" placeholder="Production API"></label>
+        <label><span>Host or IP</span><input name="host" required maxlength="255" placeholder="10.20.0.12"></label>
+        <label><span>SSH port</span><input name="port" type="number" min="1" max="65535" value="22" required></label>
+        <label><span>Username</span><input name="username" required maxlength="128" placeholder="deploy"></label>
+        <label><span>Authentication</span>
+          <select name="authType"><option value="password">Password</option><option value="private_key">Private key</option></select>
+        </label>
+        <label class="wide credential password-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" placeholder="Stored encrypted"></label>
+        <label class="wide credential key-field" hidden><span>Private key (PEM / OpenSSH)</span><textarea name="privateKey" rows="6" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></label>
+        <label class="wide credential key-field" hidden><span>Key passphrase <small>(optional)</small></span><input name="keyPassphrase" type="password" autocomplete="new-password"></label>
+        <label class="wide change-credential" hidden><span class="check-row"><input name="changeCredential" type="checkbox"> Replace stored credential</span></label>
+        <label class="wide"><span>Tags <small>(comma separated)</small></span><input name="tags" maxlength="300" placeholder="production, api, tehran"></label>
+        <label class="wide"><span>Notes <small>(optional)</small></span><textarea name="notes" rows="3" maxlength="1000" placeholder="Role, owner, maintenance notes…"></textarea></label>
+        <label class="wide"><span class="check-row"><input name="enabled" type="checkbox" checked> Available to MCP tools</span></label>
+        <label class="wide forget-key" hidden><span class="check-row warning"><input name="forgetHostKey" type="checkbox"> Forget pinned SSH host key on save</span></label>
+      </div>
+      <div id="form-error" class="form-error" role="alert" hidden></div>
+      <footer class="dialog-footer">
+        <button class="button button-quiet" type="button" data-dialog-close>Cancel</button>
+        <button class="button button-primary" id="save-server" value="default">Save server</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="server-details-dialog" class="server-details-dialog">
+    <div class="details-shell">
+      <header class="dialog-header">
+        <div>
+          <p class="eyebrow">SERVER OBSERVABILITY</p>
+          <h2 id="details-title">Server details</h2>
+          <p class="details-subtitle" id="details-subtitle"></p>
+        </div>
+        <button class="dialog-close" type="button" data-details-close aria-label="Close">×</button>
+      </header>
+      <nav class="details-tabs" aria-label="Server detail sections">
+        <button class="details-tab active" data-details-tab="overview">Overview</button>
+        <button class="details-tab" data-details-tab="hardware">Hardware</button>
+        <button class="details-tab" data-details-tab="storage">Storage</button>
+        <button class="details-tab" data-details-tab="network">Network</button>
+        <button class="details-tab" data-details-tab="services">Services</button>
+        <button class="details-tab" data-details-tab="logs">Logs</button>
+        <button class="details-tab" data-details-tab="history">Monitoring history</button>
+      </nav>
+      <section class="details-content" id="details-content" aria-live="polite">
+        <div class="details-state">Select a server to load details.</div>
+      </section>
+      <footer class="dialog-footer">
+        <button class="button button-quiet" type="button" data-export-report>Export Report</button>
+        <button class="button button-quiet" type="button" data-details-refresh>Refresh current section</button>
+        <button class="button button-primary" type="button" data-details-close>Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

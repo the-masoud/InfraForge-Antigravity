@@ -1,0 +1,15 @@
+# InfraForge configuration contains non-secret settings only.
+# Secrets such as INFRAFORGE_MASTER_KEY must come from the environment.
+
+mode = "development"
+data_dir = ""
+listen = "127.0.0.1:8741"
+external_url = "http://127.0.0.1:8741"
+log_level = "info"
+log_format = "text"
+tls_cert_file = ""
+tls_key_file = ""
+allowed_networks = "127.0.0.0/8,::1/128"
+database_busy_timeout = "5s"
+shutdown_timeout = "10s"
+migration_mode = "auto"

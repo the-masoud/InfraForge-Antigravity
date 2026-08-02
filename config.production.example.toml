@@ -1,0 +1,17 @@
+# Production secrets are intentionally absent.
+# Supply INFRAFORGE_MASTER_KEY through a protected service environment.
+# Bootstrap the first local administrator from a protected password file.
+# Create MCP service tokens through the authenticated admin interface.
+
+mode = "production"
+data_dir = "/var/lib/infraforge"
+listen = "10.20.0.15:8741"
+external_url = "https://infraforge.internal.example:8741"
+log_level = "info"
+log_format = "json"
+tls_cert_file = "/etc/infraforge/tls/server.crt"
+tls_key_file = "/etc/infraforge/tls/server.key"
+allowed_networks = "10.20.0.0/24,10.30.5.0/24"
+database_busy_timeout = "5s"
+shutdown_timeout = "30s"
+migration_mode = "manual"

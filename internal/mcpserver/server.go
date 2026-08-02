@@ -1,0 +1,962 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/infraforge/infraforge/internal/domain"
+	"github.com/infraforge/infraforge/internal/identity"
+	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/sshx"
+	"github.com/infraforge/infraforge/internal/store"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const instructions = `InfraForge manages authorized Linux servers over SSH. Start with servers_list and server_check. Prefer server_read_file and server_list_directory for inspection. Before updating an existing file, read it and pass its SHA-256 to server_write_file as expected_sha256 to prevent overwriting concurrent changes. server_exec and server_write_file can change remote systems and should receive user approval. Never place secrets in command arguments or file content unless the user explicitly requests it. Credentials are managed only in the InfraForge UI and are never exposed as MCP output.`
+
+type repository interface {
+	ListServers(context.Context) ([]domain.Server, error)
+	GetServer(context.Context, int64) (domain.Server, error)
+	GetServerByName(context.Context, string) (domain.ServerSecret, error)
+	SaveCheck(context.Context, int64, domain.CheckResult) error
+	AddAudit(context.Context, *int64, string, string, string)
+}
+
+type service struct {
+	store  repository
+	ssh    *sshx.Manager
+	policy *controlpolicy.Service
+}
+
+type serverRefInput struct {
+	Server string `json:"server" jsonschema:"Server name as shown by servers_list"`
+}
+
+type checkInput struct {
+	Server         string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	ApproveHostKey bool   `json:"approve_host_key,omitempty" jsonschema:"Explicitly approve and pin a previously unseen SSH host-key fingerprint"`
+}
+
+type getServerOutput struct {
+	Server domain.Server `json:"server"`
+}
+
+type listServersInput struct {
+	IncludeDisabled bool `json:"include_disabled,omitempty" jsonschema:"Include disabled servers; defaults to false"`
+}
+
+type listServersOutput struct {
+	Servers []domain.Server `json:"servers"`
+}
+
+type checkOutput struct {
+	Server string             `json:"server"`
+	Check  domain.CheckResult `json:"check"`
+}
+
+type execInput struct {
+	Server         string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	Command        string `json:"command" jsonschema:"Exact shell command to execute on the remote server"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout from 1 to 300 seconds; defaults to 60"`
+	ApprovalID     int64  `json:"approval_id,omitempty" jsonschema:"Approved break-glass request bound to this exact payload"`
+	Justification  string `json:"justification" jsonschema:"Required administrator justification"`
+}
+
+type execOutput struct {
+	Server string             `json:"server"`
+	Result sshx.CommandResult `json:"result"`
+}
+
+type pathInput struct {
+	Server string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	Path   string `json:"path" jsonschema:"Absolute path on the remote server"`
+}
+
+type readOutput struct {
+	Server string          `json:"server"`
+	File   sshx.FileResult `json:"file"`
+}
+
+type directoryOutput struct {
+	Server  string                `json:"server"`
+	Path    string                `json:"path"`
+	Entries []sshx.DirectoryEntry `json:"entries"`
+}
+
+type writeInput struct {
+	Server         string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	Path           string `json:"path" jsonschema:"Absolute destination path on the remote server"`
+	Content        string `json:"content" jsonschema:"Complete file content, encoded according to encoding"`
+	Encoding       string `json:"encoding,omitempty" jsonschema:"utf8 (default) or base64"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty" jsonschema:"SHA-256 returned by server_read_file; prevents overwriting a changed file. Omit only when intentionally creating or replacing without a guard."`
+	Mode           string `json:"mode,omitempty" jsonschema:"Octal permissions such as 0644; defaults to 0644"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout from 1 to 300 seconds; defaults to 60"`
+	ApprovalID     int64  `json:"approval_id,omitempty" jsonschema:"Approval bound to this exact write"`
+}
+
+type writeOutput struct {
+	Server string           `json:"server"`
+	Result sshx.WriteResult `json:"result"`
+}
+
+type runInput struct {
+	Server           string   `json:"server"`
+	Executable       string   `json:"executable"`
+	Arguments        []string `json:"arguments,omitempty"`
+	WorkingDirectory string   `json:"working_directory,omitempty"`
+	TimeoutSeconds   int      `json:"timeout_seconds,omitempty"`
+	Risk             string   `json:"risk,omitempty" jsonschema:"read, change, or destructive; defaults to change"`
+	ApprovalID       int64    `json:"approval_id,omitempty"`
+}
+
+type jobsInput struct {
+	Limit int `json:"limit,omitempty"`
+}
+
+type jobSubmitInput struct {
+	Name             string   `json:"name,omitempty"`
+	Server           string   `json:"server"`
+	JobType          string   `json:"job_type,omitempty" jsonschema:"health_check or command"`
+	Executable       string   `json:"executable,omitempty"`
+	Arguments        []string `json:"arguments,omitempty"`
+	WorkingDirectory string   `json:"working_directory,omitempty"`
+	TimeoutSeconds   int      `json:"timeout_seconds,omitempty"`
+	MaxRetries       int      `json:"max_retries,omitempty"`
+	Risk             string   `json:"risk,omitempty"`
+	ApprovalID       int64    `json:"approval_id,omitempty"`
+	ScheduleKind     string   `json:"schedule_kind,omitempty"`
+	ScheduleValue    string   `json:"schedule_value,omitempty"`
+	Timezone         string   `json:"timezone,omitempty"`
+}
+
+type jobIDInput struct {
+	JobID int64 `json:"job_id" jsonschema:"Durable job run identifier"`
+}
+
+type monitorIDInput struct {
+	MonitorID int64 `json:"monitor_id"`
+}
+
+type approvalsInput struct {
+	Status string `json:"status,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+type approvalIDInput struct {
+	ApprovalID int64 `json:"approval_id"`
+}
+
+func New(
+	repository repository,
+	sshManager *sshx.Manager,
+	version string,
+	logger *slog.Logger,
+	policies ...*controlpolicy.Service,
+) *mcp.Server {
+	return newServer(repository, sshManager, version, logger, nil, policies...)
+}
+
+func NewForActor(
+	repository repository,
+	sshManager *sshx.Manager,
+	version string,
+	logger *slog.Logger,
+	policyService *controlpolicy.Service,
+	actor domain.Actor,
+) *mcp.Server {
+	return newServer(repository, sshManager, version, logger, &actor, policyService)
+}
+
+func newServer(
+	repository repository,
+	sshManager *sshx.Manager,
+	version string,
+	logger *slog.Logger,
+	visibleActor *domain.Actor,
+	policies ...*controlpolicy.Service,
+) *mcp.Server {
+	svc := &service{store: repository, ssh: sshManager}
+	if len(policies) > 0 {
+		svc.policy = policies[0]
+	}
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "infraforge", Title: "InfraForge Server Manager", Version: version},
+		&mcp.ServerOptions{Instructions: instructions, Logger: logger, Capabilities: &mcp.ServerCapabilities{}},
+	)
+	readOnly := mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)}
+	remoteRead := mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(true)}
+	mutating := mcp.ToolAnnotations{
+		ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true),
+	}
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "servers_list", Title: "List managed servers",
+		Description: "List configured servers without exposing credentials.",
+		Annotations: &readOnly,
+	}, svc.listServers)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_get", Title: "Get server details",
+		Description: "Get non-secret configuration and last known status for one managed server.",
+		Annotations: &readOnly,
+	}, svc.getServer)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_check", Title: "Check server health",
+		Description: "Connect over SSH and return typed identity, CPU, load, memory, swap, storage, block-device, network, root-disk, and latency status. This also pins a previously unseen SSH host key.",
+		Annotations: &remoteRead,
+	}, svc.checkServer)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_exec", Title: "Run remote command",
+		Description: "Execute an exact shell command on a managed server. Output is capped at 1 MiB per stream. This tool can modify the remote system.",
+		Annotations: &mutating,
+	}, svc.exec)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_read_file", Title: "Read remote file",
+		Description: "Read a remote file up to 4 MiB over SFTP and return its content, metadata, and SHA-256.",
+		Annotations: &remoteRead,
+	}, svc.readFile)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_list_directory", Title: "List remote directory",
+		Description: "List up to 500 entries in an absolute remote directory over SFTP.",
+		Annotations: &remoteRead,
+	}, svc.listDirectory)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_write_file", Title: "Write remote file",
+		Description: "Atomically write a complete remote file up to 4 MiB over SFTP. Pass expected_sha256 when updating a file to prevent lost updates.",
+		Annotations: &mutating,
+	}, svc.writeFile)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "server_run", Title: "Run a structured remote command",
+		Description: "Run an executable with a structured argument array after server-side policy and approval checks.",
+		Annotations: &mutating,
+	}, svc.runStructured)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "monitors_list", Title: "List health monitors",
+		Description: "List durable health monitors and their current state.",
+		Annotations: &readOnly,
+	}, svc.listMonitors)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "monitor_get", Title: "Get health monitor",
+		Description: "Get one durable health monitor.",
+		Annotations: &readOnly,
+	}, svc.getMonitor)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "jobs_list", Title: "List durable jobs",
+		Description: "List durable job definitions.",
+		Annotations: &readOnly,
+	}, svc.listJobs)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "job_submit", Title: "Submit durable work",
+		Description: "Validate policy and approval, queue durable work, and return identifiers immediately.",
+		Annotations: &mutating,
+	}, svc.submitJob)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "job_status", Title: "Get job run status",
+		Description: "Get durable job run state. Retained output is not returned through this tool.",
+		Annotations: &readOnly,
+	}, svc.jobStatus)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "job_cancel", Title: "Cancel a job run",
+		Description: "Request cancellation for queued or running durable work.",
+		Annotations: &mutating,
+	}, svc.cancelJob)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "approvals_list", Title: "List approvals",
+		Description: "List approval requests visible to the authenticated principal.",
+		Annotations: &readOnly,
+	}, svc.listApprovals)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "approval_status", Title: "Get approval status",
+		Description: "Get immutable payload binding and current approval status.",
+		Annotations: &readOnly,
+	}, svc.approvalStatus)
+	svc.addResourcesAndPrompts(server)
+	if visibleActor != nil {
+		var remove []string
+		if !visibleActor.Can("servers.read") {
+			remove = append(remove, "servers_list", "server_get")
+		}
+		if !visibleActor.Can("operations.read") {
+			remove = append(remove, "server_check", "server_read_file", "server_list_directory")
+		}
+		if !visibleActor.Can("operations.write") {
+			remove = append(remove, "server_write_file", "server_run")
+		}
+		if !visibleActor.Can("users.manage") || visibleActor.Type != "user" || !visibleActor.MFAVerified {
+			remove = append(remove, "server_exec")
+		}
+		if !visibleActor.Can("jobs.read") {
+			remove = append(remove, "monitors_list", "monitor_get", "jobs_list", "job_status")
+		}
+		if !visibleActor.Can("jobs.run") {
+			remove = append(remove, "job_submit", "job_cancel")
+		}
+		if !visibleActor.Can("operations.write") && !visibleActor.Can("operations.approve") {
+			remove = append(remove, "approvals_list", "approval_status")
+		}
+		server.RemoveTools(remove...)
+	}
+	return server
+}
+
+func (s *service) listServers(ctx context.Context, _ *mcp.CallToolRequest, input listServersInput) (*mcp.CallToolResult, listServersOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("servers.read") {
+		return nil, listServersOutput{}, controlpolicy.ErrDenied
+	}
+	servers, err := s.store.ListServers(ctx)
+	if err != nil {
+		return nil, listServersOutput{}, err
+	}
+	if !input.IncludeDisabled {
+		filtered := make([]domain.Server, 0, len(servers))
+		for _, item := range servers {
+			if item.Enabled && actor.CanServer(item.ID) {
+				filtered = append(filtered, item)
+			}
+		}
+		servers = filtered
+	}
+	return nil, listServersOutput{Servers: servers}, nil
+}
+
+func (s *service) getServer(ctx context.Context, _ *mcp.CallToolRequest, input serverRefInput) (*mcp.CallToolResult, getServerOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("servers.read") {
+		return nil, getServerOutput{}, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, getServerOutput{}, err
+	}
+	if !actor.CanServer(server.ID) {
+		return nil, getServerOutput{}, controlpolicy.ErrDenied
+	}
+	server.Credential = ""
+	server.KeyPassphrase = ""
+	return nil, getServerOutput{Server: server.Server}, nil
+}
+
+func (s *service) checkServer(ctx context.Context, _ *mcp.CallToolRequest, input checkInput) (*mcp.CallToolResult, checkOutput, error) {
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, checkOutput{}, err
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_check", ServerID: server.ID, ServerName: server.Name,
+		Host: server.Host, Risk: "read",
+	}, 0)
+	if err != nil {
+		return nil, checkOutput{}, err
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result := s.ssh.CheckWithHostKeyApproval(checkCtx, server, input.ApproveHostKey)
+	_ = s.store.SaveCheck(ctx, server.ID, result)
+	status := "success"
+	if !result.OK {
+		status = "error"
+	}
+	s.auditOutcome(ctx, server.ID, "server_check", status, safeSummary(result.Error, "health check completed"))
+	if !result.OK {
+		return nil, checkOutput{}, errors.New(result.Error)
+	}
+	return nil, checkOutput{Server: server.Name, Check: result}, nil
+}
+
+func (s *service) exec(ctx context.Context, _ *mcp.CallToolRequest, input execInput) (*mcp.CallToolResult, execOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("users.manage") || actor.Type != "user" || !actor.MFAVerified ||
+		strings.TrimSpace(input.Justification) == "" {
+		return nil, execOutput{}, errors.New("server_exec is administrator-only break-glass; justification and approval are required")
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_exec", ServerID: server.ID, ServerName: server.Name, Host: server.Host,
+		Executable: "sh", Arguments: []string{"-lc", input.Command}, Risk: "destructive",
+		Reason: input.Justification,
+	}, input.ApprovalID)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	timeout, err := toolTimeout(input.TimeoutSeconds)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := s.ssh.RunCommand(runCtx, server, input.Command)
+	if err != nil {
+		s.auditOutcome(ctx, server.ID, "server_exec", "error", safeSummary(err.Error(), "command failed"))
+		return nil, execOutput{}, err
+	}
+	status := "success"
+	if result.ExitCode != 0 {
+		status = "nonzero_exit"
+	}
+	s.auditOutcome(ctx, server.ID, "server_exec", status,
+		fmt.Sprintf("command completed with exit code %d (%d characters)", result.ExitCode, len(input.Command)))
+	return nil, execOutput{Server: server.Name, Result: result}, nil
+}
+
+func (s *service) readFile(ctx context.Context, _ *mcp.CallToolRequest, input pathInput) (*mcp.CallToolResult, readOutput, error) {
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, readOutput{}, err
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_read_file", ServerID: server.ID, ServerName: server.Name,
+		Host: server.Host, Path: input.Path, Risk: "read",
+	}, 0)
+	if err != nil {
+		return nil, readOutput{}, err
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	result, err := s.ssh.ReadFile(readCtx, server, input.Path)
+	if err != nil {
+		s.auditOutcome(ctx, server.ID, "server_read_file", "error", safeSummary(err.Error(), "read failed"))
+		return nil, readOutput{}, err
+	}
+	s.auditOutcome(ctx, server.ID, "server_read_file", "success", "read "+result.Path)
+	return nil, readOutput{Server: server.Name, File: result}, nil
+}
+
+func (s *service) listDirectory(ctx context.Context, _ *mcp.CallToolRequest, input pathInput) (*mcp.CallToolResult, directoryOutput, error) {
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, directoryOutput{}, err
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_list_directory", ServerID: server.ID, ServerName: server.Name,
+		Host: server.Host, Path: input.Path, Risk: "read",
+	}, 0)
+	if err != nil {
+		return nil, directoryOutput{}, err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	entries, err := s.ssh.ListDirectory(listCtx, server, input.Path)
+	if err != nil {
+		s.auditOutcome(ctx, server.ID, "server_list_directory", "error", safeSummary(err.Error(), "list failed"))
+		return nil, directoryOutput{}, err
+	}
+	s.auditOutcome(ctx, server.ID, "server_list_directory", "success", "listed "+input.Path)
+	return nil, directoryOutput{Server: server.Name, Path: input.Path, Entries: entries}, nil
+}
+
+func (s *service) writeFile(ctx context.Context, _ *mcp.CallToolRequest, input writeInput) (*mcp.CallToolResult, writeOutput, error) {
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, writeOutput{}, err
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_write_file", ServerID: server.ID, ServerName: server.Name,
+		Host: server.Host, Path: input.Path, Risk: "change",
+	}, input.ApprovalID)
+	if err != nil {
+		return nil, writeOutput{}, err
+	}
+	timeout, err := toolTimeout(input.TimeoutSeconds)
+	if err != nil {
+		return nil, writeOutput{}, err
+	}
+	content, err := sshx.DecodeContent(input.Content, input.Encoding)
+	if err != nil {
+		return nil, writeOutput{}, err
+	}
+	mode, err := sshx.ParseMode(input.Mode)
+	if err != nil {
+		return nil, writeOutput{}, err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := s.ssh.WriteFile(writeCtx, server, input.Path, content, input.ExpectedSHA256, mode)
+	if err != nil {
+		s.auditOutcome(ctx, server.ID, "server_write_file", "error", safeSummary(err.Error(), "write failed"))
+		return nil, writeOutput{}, err
+	}
+	s.auditOutcome(ctx, server.ID, "server_write_file", "success",
+		fmt.Sprintf("wrote %s (%d bytes)", result.Path, result.Bytes))
+	return nil, writeOutput{Server: server.Name, Result: result}, nil
+}
+
+type controlStore interface {
+	ListMonitors(context.Context, int) ([]domain.Monitor, error)
+	GetMonitor(context.Context, int64) (domain.Monitor, error)
+	ListJobs(context.Context, int) ([]domain.Job, error)
+	SubmitJob(context.Context, domain.Actor, string, string, int64, domain.JobSpec, string) (domain.Job, domain.JobRun, error)
+	GetJobRun(context.Context, int64, bool) (domain.JobRun, error)
+	CancelJobRun(context.Context, int64) error
+	ConfigureJobSchedule(context.Context, int64, string, string, string) (domain.Job, error)
+	ListApprovals(context.Context, string, int) ([]domain.Approval, error)
+	GetApproval(context.Context, int64) (domain.Approval, error)
+	MonitoringHistory(context.Context, int64, int64, int) ([]domain.MonitoringPoint, error)
+	ListAudit(context.Context, int) ([]domain.AuditEvent, error)
+}
+
+func (s *service) controls() (controlStore, error) {
+	result, ok := s.store.(controlStore)
+	if !ok {
+		return nil, errors.New("durable control-plane store is unavailable")
+	}
+	return result, nil
+}
+
+func (s *service) runStructured(ctx context.Context, _ *mcp.CallToolRequest, input runInput) (*mcp.CallToolResult, execOutput, error) {
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	risk := input.Risk
+	if risk == "" {
+		risk = "change"
+	}
+	if risk != "read" && risk != "change" && risk != "destructive" {
+		return nil, execOutput{}, errors.New("risk must be read, change, or destructive")
+	}
+	server, _, err = s.authorizeRemote(ctx, server, controlpolicy.Operation{
+		Name: "server_run", ServerID: server.ID, ServerName: server.Name, Host: server.Host,
+		Executable: input.Executable, Arguments: input.Arguments,
+		Path: input.WorkingDirectory, Risk: risk,
+	}, input.ApprovalID)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	timeout, err := toolTimeout(input.TimeoutSeconds)
+	if err != nil {
+		return nil, execOutput{}, err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	result, err := s.ssh.RunStructured(runCtx, server, input.Executable, input.Arguments, input.WorkingDirectory)
+	if err != nil {
+		s.auditOutcome(ctx, server.ID, "server_run", "error", safeSummary(err.Error(), "structured command failed"))
+		return nil, execOutput{}, err
+	}
+	s.auditOutcome(ctx, server.ID, "server_run", "success",
+		fmt.Sprintf("structured command completed with exit code %d", result.ExitCode))
+	return nil, execOutput{Server: server.Name, Result: result}, nil
+}
+
+func (s *service) listMonitors(ctx context.Context, _ *mcp.CallToolRequest, input jobsInput) (*mcp.CallToolResult, map[string]any, error) {
+	if !actorForContext(ctx).Can("jobs.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := controls.ListMonitors(ctx, input.Limit)
+	return nil, map[string]any{"monitors": items}, err
+}
+
+func (s *service) getMonitor(ctx context.Context, _ *mcp.CallToolRequest, input monitorIDInput) (*mcp.CallToolResult, map[string]any, error) {
+	if !actorForContext(ctx).Can("jobs.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	item, err := controls.GetMonitor(ctx, input.MonitorID)
+	return nil, map[string]any{"monitor": item}, err
+}
+
+func (s *service) listJobs(ctx context.Context, _ *mcp.CallToolRequest, input jobsInput) (*mcp.CallToolResult, map[string]any, error) {
+	if !actorForContext(ctx).Can("jobs.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := controls.ListJobs(ctx, input.Limit)
+	return nil, map[string]any{"jobs": items}, err
+}
+
+func (s *service) submitJob(ctx context.Context, _ *mcp.CallToolRequest, input jobSubmitInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("jobs.run") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, nil, err
+	}
+	if input.JobType == "" {
+		input.JobType = "command"
+	}
+	risk := input.Risk
+	if input.JobType == "health_check" {
+		risk = "read"
+	} else if risk == "" {
+		risk = "change"
+	}
+	if input.ScheduleKind != "" && input.ScheduleKind != "manual" && risk != "read" {
+		return nil, nil, errors.New("automatic schedules are limited to read-only jobs")
+	}
+	if err := store.ValidateSchedule(input.ScheduleKind, input.ScheduleValue, input.Timezone); err != nil {
+		return nil, nil, err
+	}
+	spec := domain.JobSpec{
+		Executable: input.Executable, Arguments: input.Arguments,
+		WorkingDirectory: input.WorkingDirectory, TimeoutSeconds: input.TimeoutSeconds,
+		MaxRetries: input.MaxRetries, Risk: risk,
+	}
+	if spec.TimeoutSeconds == 0 {
+		spec.TimeoutSeconds = 60
+	}
+	if s.policy == nil {
+		return nil, nil, errors.New("policy service is unavailable")
+	}
+	operationName := "server_run"
+	if input.JobType == "health_check" {
+		operationName = "server_check"
+	}
+	decision, err := s.policy.Authorize(ctx, actor, controlpolicy.Operation{
+		Name: operationName, ServerID: server.ID, ServerName: server.Name, Host: server.Host,
+		Executable: spec.Executable, Arguments: spec.Arguments,
+		Path: spec.WorkingDirectory, Risk: spec.Risk,
+	}, input.ApprovalID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var cidrs []string
+	for _, prefix := range decision.TargetCIDRs {
+		cidrs = append(cidrs, prefix.String())
+	}
+	spec.TargetCIDRs = strings.Join(cidrs, ",")
+	spec.ApprovalID = input.ApprovalID
+	if err := s.auditStart(ctx, server.ID, "job_submit", decision, input.ApprovalID); err != nil {
+		return nil, nil, fmt.Errorf("audit recording failed; job was not queued: %w", err)
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	job, run, err := controls.SubmitJob(ctx, actor, input.Name, input.JobType, server.ID, spec, "mcp")
+	if err == nil && input.ScheduleKind != "" && input.ScheduleKind != "manual" {
+		job, err = controls.ConfigureJobSchedule(ctx, job.ID, input.ScheduleKind,
+			input.ScheduleValue, input.Timezone)
+	}
+	return nil, map[string]any{"job_id": job.ID, "run_id": run.ID, "status": run.Status}, err
+}
+
+func (s *service) jobStatus(ctx context.Context, _ *mcp.CallToolRequest, input jobIDInput) (*mcp.CallToolResult, map[string]any, error) {
+	if !actorForContext(ctx).Can("jobs.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	run, err := controls.GetJobRun(ctx, input.JobID, false)
+	return nil, map[string]any{"run": run}, err
+}
+
+func (s *service) cancelJob(ctx context.Context, _ *mcp.CallToolRequest, input jobIDInput) (*mcp.CallToolResult, map[string]any, error) {
+	if !actorForContext(ctx).Can("jobs.run") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	err = controls.CancelJobRun(ctx, input.JobID)
+	return nil, map[string]any{"cancel_requested": err == nil}, err
+}
+
+func (s *service) listApprovals(ctx context.Context, _ *mcp.CallToolRequest, input approvalsInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("operations.write") && !actor.Can("operations.approve") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := controls.ListApprovals(ctx, input.Status, input.Limit)
+	return nil, map[string]any{"approvals": items}, err
+}
+
+func (s *service) approvalStatus(ctx context.Context, _ *mcp.CallToolRequest, input approvalIDInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("operations.write") && !actor.Can("operations.approve") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	controls, err := s.controls()
+	if err != nil {
+		return nil, nil, err
+	}
+	item, err := controls.GetApproval(ctx, input.ApprovalID)
+	return nil, map[string]any{"approval": item}, err
+}
+
+func (s *service) resolveServer(ctx context.Context, reference string) (domain.ServerSecret, error) {
+	reference = strings.TrimSpace(reference)
+	if reference == "" {
+		return domain.ServerSecret{}, errors.New("server is required")
+	}
+	if id, err := strconv.ParseInt(reference, 10, 64); err == nil {
+		server, getErr := s.store.GetServer(ctx, id)
+		if getErr != nil {
+			return domain.ServerSecret{}, getErr
+		}
+		return s.store.GetServerByName(ctx, server.Name)
+	}
+	return s.store.GetServerByName(ctx, reference)
+}
+
+func actorForContext(ctx context.Context) domain.Actor {
+	if actor, ok := identity.ActorFromContext(ctx); ok {
+		return actor
+	}
+	// Stdio is an explicitly local transport, and unit tests call handlers over
+	// in-memory transports. HTTP requests always receive an authenticated actor
+	// from the web security middleware before reaching MCP.
+	return domain.Actor{
+		Type: "local", Username: "local-stdio", MFAVerified: true,
+		Permissions: map[string]bool{"*": true},
+	}
+}
+
+func (s *service) authorizeRemote(
+	ctx context.Context,
+	server domain.ServerSecret,
+	operation controlpolicy.Operation,
+	approvalID int64,
+) (domain.ServerSecret, controlpolicy.Decision, error) {
+	if !server.Enabled {
+		return domain.ServerSecret{}, controlpolicy.Decision{},
+			fmt.Errorf("%w: server is disabled for MCP operations", controlpolicy.ErrDenied)
+	}
+	actor := actorForContext(ctx)
+	if !actor.CanServer(server.ID) {
+		return domain.ServerSecret{}, controlpolicy.Decision{}, controlpolicy.ErrDenied
+	}
+	if s.policy == nil {
+		return server, controlpolicy.Decision{Allowed: true, Risk: operation.Risk}, nil
+	}
+	decision, err := s.policy.Authorize(ctx, actor, operation, approvalID)
+	if err != nil {
+		return domain.ServerSecret{}, decision, err
+	}
+	resolved, err := controlpolicy.ResolveAllowedTarget(ctx, server.Host, decision.TargetCIDRs)
+	if err != nil {
+		return domain.ServerSecret{}, decision, err
+	}
+	if err := s.auditStart(ctx, server.ID, operation.Name, decision, approvalID); err != nil {
+		return domain.ServerSecret{}, decision, fmt.Errorf("audit recording failed; remote operation was not started: %w", err)
+	}
+	server.Host = resolved.String()
+	return server, decision, nil
+}
+
+func (s *service) auditStart(
+	ctx context.Context,
+	serverID int64,
+	action string,
+	decision controlpolicy.Decision,
+	approvalID int64,
+) error {
+	writer, ok := s.store.(interface {
+		WriteAudit(context.Context, domain.AuditEvent) error
+	})
+	if !ok {
+		s.store.AddAudit(ctx, &serverID, action, "started", "remote operation started")
+		return nil
+	}
+	actor := actorForContext(ctx)
+	var actorID, approval *int64
+	if actor.ID != 0 {
+		actorID = &actor.ID
+	}
+	if approvalID != 0 {
+		approval = &approvalID
+	}
+	return writer.WriteAudit(ctx, domain.AuditEvent{
+		ServerID: &serverID, Action: action, Status: "started", Summary: "remote operation authorized",
+		ActorType: actor.Type, ActorID: actorID, RequestID: actor.RequestID,
+		SourceIP: actor.SourceIP, PolicyDecision: decision.PolicyName,
+		ApprovalID: approval, PayloadDigest: decision.Digest, Outcome: "started",
+	})
+}
+
+func (s *service) auditOutcome(ctx context.Context, serverID int64, action, status, summary string) {
+	writer, ok := s.store.(interface {
+		WriteAudit(context.Context, domain.AuditEvent) error
+	})
+	if !ok {
+		s.store.AddAudit(ctx, &serverID, action, status, summary)
+		return
+	}
+	actor := actorForContext(ctx)
+	var actorID *int64
+	if actor.ID != 0 {
+		actorID = &actor.ID
+	}
+	_ = writer.WriteAudit(ctx, domain.AuditEvent{
+		ServerID: &serverID, Action: action, Status: status, Summary: summary,
+		ActorType: actor.Type, ActorID: actorID, RequestID: actor.RequestID,
+		SourceIP: actor.SourceIP, Outcome: status,
+	})
+}
+
+func (s *service) addResourcesAndPrompts(server *mcp.Server) {
+	readOnly := &mcp.Annotations{Audience: []mcp.Role{"assistant"}}
+	for _, resource := range []*mcp.ResourceTemplate{
+		{URITemplate: "infraforge://servers/{server}/status", Name: "server-status",
+			Title: "Server status", Description: "Current non-secret server configuration and status.",
+			MIMEType: "application/json", Annotations: readOnly},
+		{URITemplate: "infraforge://servers/{server}/history", Name: "monitoring-history",
+			Title: "Monitoring history", Description: "Recent health history for a server ID.",
+			MIMEType: "application/json", Annotations: readOnly},
+		{URITemplate: "infraforge://job-runs/{id}", Name: "job-run",
+			Title: "Job run", Description: "Durable job run state without retained command output.",
+			MIMEType: "application/json", Annotations: readOnly},
+	} {
+		server.AddResourceTemplate(resource, s.readResource)
+	}
+	server.AddResource(&mcp.Resource{
+		URI: "infraforge://audit/recent", Name: "recent-audit", Title: "Recent audit events",
+		Description: "Recent attributed audit events.", MIMEType: "application/json",
+		Annotations: readOnly,
+	}, s.readResource)
+	for _, prompt := range []*mcp.Prompt{
+		{Name: "diagnose_server", Title: "Diagnose a server", Description: "Inspect status and monitoring before suggesting a fix",
+			Arguments: []*mcp.PromptArgument{{Name: "server", Description: "Server name", Required: true}}},
+		{Name: "plan_safe_change", Title: "Plan a safe change", Description: "Create a policy-aware, reversible change plan",
+			Arguments: []*mcp.PromptArgument{{Name: "server", Description: "Server name", Required: true}, {Name: "goal", Description: "Desired outcome", Required: true}}},
+		{Name: "review_failed_run", Title: "Review a failed run", Description: "Analyze a failed durable job without exposing secrets",
+			Arguments: []*mcp.PromptArgument{{Name: "run_id", Description: "Job run ID", Required: true}}},
+	} {
+		server.AddPrompt(prompt, s.getPrompt)
+	}
+}
+
+func (s *service) readResource(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	uri := request.Params.URI
+	actor := actorForContext(ctx)
+	var value any
+	switch {
+	case uri == "infraforge://audit/recent":
+		if !actor.Can("audit.read") {
+			return nil, controlpolicy.ErrDenied
+		}
+		controls, err := s.controls()
+		if err != nil {
+			return nil, err
+		}
+		value, err = controls.ListAudit(ctx, 50)
+		if err != nil {
+			return nil, err
+		}
+	case strings.HasPrefix(uri, "infraforge://servers/") && strings.HasSuffix(uri, "/status"):
+		if !actor.Can("servers.read") {
+			return nil, controlpolicy.ErrDenied
+		}
+		reference := strings.TrimSuffix(strings.TrimPrefix(uri, "infraforge://servers/"), "/status")
+		server, err := s.resolveServer(ctx, reference)
+		if err != nil {
+			return nil, err
+		}
+		if !actor.CanServer(server.ID) {
+			return nil, controlpolicy.ErrDenied
+		}
+		value = server.Server
+	case strings.HasPrefix(uri, "infraforge://servers/") && strings.HasSuffix(uri, "/history"):
+		if !actor.Can("jobs.read") {
+			return nil, controlpolicy.ErrDenied
+		}
+		reference := strings.TrimSuffix(strings.TrimPrefix(uri, "infraforge://servers/"), "/history")
+		id, err := strconv.ParseInt(reference, 10, 64)
+		if err != nil || !actor.CanServer(id) {
+			return nil, controlpolicy.ErrDenied
+		}
+		controls, err := s.controls()
+		if err != nil {
+			return nil, err
+		}
+		value, err = controls.MonitoringHistory(ctx, id, 0, 50)
+		if err != nil {
+			return nil, err
+		}
+	case strings.HasPrefix(uri, "infraforge://job-runs/"):
+		if !actor.Can("jobs.read") {
+			return nil, controlpolicy.ErrDenied
+		}
+		id, err := strconv.ParseInt(strings.TrimPrefix(uri, "infraforge://job-runs/"), 10, 64)
+		if err != nil {
+			return nil, mcp.ResourceNotFoundError(uri)
+		}
+		controls, err := s.controls()
+		if err != nil {
+			return nil, err
+		}
+		value, err = controls.GetJobRun(ctx, id, false)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, mcp.ResourceNotFoundError(uri)
+	}
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{
+		URI: uri, MIMEType: "application/json", Text: string(encoded),
+	}}}, nil
+}
+
+func (s *service) getPrompt(_ context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	arguments := request.Params.Arguments
+	var text string
+	switch request.Params.Name {
+	case "diagnose_server":
+		text = "Diagnose server " + arguments["server"] + ". Read its status and monitoring history first. Use read-only tools before proposing changes. Identify evidence, uncertainty, and the safest next check."
+	case "plan_safe_change":
+		text = "Plan this change for server " + arguments["server"] + ": " + arguments["goal"] + ". Use structured commands, identify the applicable policy and risk, require an immutable approval for risky work, and include verification and rollback."
+	case "review_failed_run":
+		text = "Review failed InfraForge run " + arguments["run_id"] + ". Inspect the run resource, server status, monitoring history, and recent audit events. Do not infer success when the outcome is marked unknown."
+	default:
+		return nil, errors.New("unknown prompt")
+	}
+	return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{
+		Role: "user", Content: &mcp.TextContent{Text: text},
+	}}}, nil
+}
+
+func toolTimeout(seconds int) (time.Duration, error) {
+	if seconds == 0 {
+		seconds = 60
+	}
+	if seconds < 1 || seconds > 300 {
+		return 0, errors.New("timeout_seconds must be between 1 and 300")
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+func safeSummary(errorText, fallback string) string {
+	errorText = strings.TrimSpace(errorText)
+	if errorText == "" {
+		return fallback
+	}
+	if len(errorText) > 300 {
+		return errorText[:300]
+	}
+	return errorText
+}
+
+func boolPtr(value bool) *bool {
+	return &value
+}

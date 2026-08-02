@@ -1,0 +1,737 @@
+const state = {
+  servers: [], status: null, audit: [], monitors: [], jobs: [], approvals: [],
+  actor: null, editing: null, query: "",
+  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null }
+};
+const $ = (selector) => document.querySelector(selector);
+const list = $("#server-list");
+const empty = $("#empty-state");
+const dialog = $("#server-dialog");
+const form = $("#server-form");
+const toast = $("#toast");
+const detailsDialog = $("#server-details-dialog");
+const detailsContent = $("#details-content");
+
+function clearLoginSecrets() {
+  const loginForm = $("#login-form");
+  loginForm.elements.password.value = "";
+}
+
+function clearServerSecrets() {
+  form.elements.password.value = "";
+  form.elements.privateKey.value = "";
+  form.elements.keyPassphrase.value = "";
+}
+
+async function api(path, options = {}) {
+  const headers = { Accept: "application/json", "X-InfraForge-Request": "1", ...(options.headers || {}) };
+  const csrf = document.cookie.split("; ").find(item => item.startsWith("infraforge_csrf="))?.split("=")[1];
+  if (csrf) headers["X-CSRF-Token"] = decodeURIComponent(csrf);
+  if (options.body) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, { ...options, headers });
+  if (response.status === 204) return null;
+  let body;
+  try { body = await response.json(); } catch { body = {}; }
+  if (!response.ok) {
+    const error = new Error(body.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    error.code = body.code;
+    throw error;
+  }
+  return body;
+}
+
+function can(permission) {
+  return Boolean(state.actor?.permissions?.["*"] || state.actor?.permissions?.[permission]);
+}
+
+function showApplication(actor) {
+  state.actor = actor;
+  $("#auth-shell").hidden = true;
+  $("#application").hidden = false;
+  const label = document.querySelector(".service-state span:nth-child(2)");
+  if (label) label.textContent = actor.username || actor.type;
+  if (!$("#logout-button")) {
+    const button = document.createElement("button");
+    button.id = "logout-button";
+    button.className = "button button-quiet logout-button";
+    button.textContent = "Log out";
+    document.querySelector(".service-state").append(button);
+    button.addEventListener("click", logoutSession);
+  }
+}
+
+function showLogin() {
+  state.actor = null;
+  $("#application").hidden = true;
+  $("#auth-shell").hidden = false;
+  $("#login-form").hidden = false;
+  $("#login-form").elements.username.focus();
+}
+
+async function login(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const errorBox = $("#login-error");
+  errorBox.hidden = true;
+  const username = form.elements.username.value;
+  const password = form.elements.password.value;
+  try {
+    const result = await api("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({
+        username,
+        password,
+        totp: ""
+      })
+    });
+    clearLoginSecrets();
+    if (result.mfaEnrollmentNeeded) throw new Error("MFA is enabled for this account; disable it with the admin CLI.");
+    showApplication(result.user);
+    await load();
+  } catch (error) {
+    clearLoginSecrets();
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+  }
+}
+
+async function logoutSession() {
+  try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } catch {}
+  clearLoginSecrets();
+  clearServerSecrets();
+  location.reload();
+}
+
+function escapeHTML(value = "") {
+  return String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]);
+}
+
+function initials(name) {
+  return name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join("").toUpperCase() || "SV";
+}
+
+function relativeTime(value) {
+  if (!value || value.startsWith("0001-")) return "Never checked";
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(value).getTime()) / 1000));
+  if (seconds < 60) return "Just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+function formatBytes(value) {
+  const bytes = Number(value || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / (1024 ** index)).toFixed(index ? 1 : 0)} ${units[index]}`;
+}
+
+function formatDate(value) {
+  if (!value || String(value).startsWith("0001-")) return "Never";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString();
+}
+
+function detailError(error) {
+  const code = escapeHTML(error.code || "request_failed");
+  const message = escapeHTML(error.message || "The request failed.");
+  let title = "Could not load this section";
+  if (error.status === 403) title = "Permission denied";
+  if (error.status === 504 || error.code === "ssh_timeout") title = "SSH request timed out";
+  if (error.code === "ssh_observability_failed") title = "SSH observability error";
+  return `<div class="details-state error-state"><strong>${title}</strong><p>${message}</p><code>${code}</code></div>`;
+}
+
+function renderStatus() {
+  const counts = state.status?.servers || {};
+  $("#stat-total").textContent = counts.total ?? 0;
+  $("#stat-online").textContent = counts.online ?? 0;
+  $("#stat-offline").textContent = counts.offline ?? 0;
+  $("#stat-unknown").textContent = counts.unknown ?? 0;
+  $("#version").textContent = `v${state.status?.version || "dev"}`;
+  $("#mcp-endpoint").textContent = `${location.origin}${state.status?.mcpEndpoint || "/mcp"}`;
+}
+
+function renderServers() {
+  const query = state.query.toLowerCase();
+  const servers = state.servers.filter(server =>
+    [server.name, server.host, server.username, server.tags].join(" ").toLowerCase().includes(query)
+  );
+  empty.hidden = state.servers.length !== 0 || query !== "";
+  if (!servers.length) {
+    list.innerHTML = query && state.servers.length ? `<div class="empty-state"><h3>No matching servers</h3><p>Try a different name, address, username, or tag.</p></div>` : "";
+    return;
+  }
+  list.innerHTML = servers.map(server => {
+    const status = server.enabled ? (server.lastStatus || "unknown") : "disabled";
+    const tags = (server.tags || "").split(",").map(tag => tag.trim()).filter(Boolean).slice(0, 3);
+    return `<article class="server-row" data-id="${server.id}">
+      <div class="server-primary">
+        <span class="server-avatar">${escapeHTML(initials(server.name))}</span>
+        <div><div class="server-name">${escapeHTML(server.name)}</div><div class="server-user">${escapeHTML(server.username)} · ${server.authType === "private_key" ? "SSH key" : "password"}</div></div>
+      </div>
+      <div class="server-address"><code>${escapeHTML(server.host)}:${server.port}</code><div>${escapeHTML(server.notes || "No notes")}</div></div>
+      <div class="status-badge status-${escapeHTML(status)}"><span class="status-dot"></span>${escapeHTML(status)}</div>
+      <div><div class="tags">${tags.map(tag => `<span class="tag">${escapeHTML(tag)}</span>`).join("") || `<span class="subtle">No tags</span>`}</div><div class="last-check">${relativeTime(server.lastCheckedAt)}</div></div>
+      <div class="row-actions">
+        <button class="icon-button" data-action="details" title="Open server details">Details</button>
+        <button class="icon-button check-button" data-action="check" title="Run health check">Check</button>
+        <button class="icon-button" data-action="edit" title="Edit server">✎</button>
+        <button class="icon-button" data-action="delete" title="Delete server">×</button>
+      </div>
+    </article>`;
+  }).join("");
+}
+
+function renderAudit() {
+  const target = $("#audit-list");
+  if (!state.audit.length) {
+    target.innerHTML = `<div class="empty-state"><p>Activity will appear after you add or check a server, or an agent uses a tool.</p></div>`;
+    return;
+  }
+  target.innerHTML = state.audit.slice(0, 25).map(event => `
+    <div class="audit-item">
+      <span class="audit-action">${escapeHTML(event.action)}</span>
+      <span class="audit-status ${escapeHTML(event.status)}">${escapeHTML(event.status)}</span>
+      <span class="audit-summary">${escapeHTML(event.summary)}</span>
+      <time class="audit-time">${relativeTime(event.createdAt)}</time>
+    </div>`).join("");
+}
+
+function renderOperations() {
+  $("#monitor-list").innerHTML = state.monitors.length ? state.monitors.map(item => `
+    <div class="compact-item"><div><strong>${escapeHTML(item.name)}</strong><span class="subtle">${escapeHTML(item.scheduleValue)} · ${escapeHTML(item.timezone)}</span></div><code>${escapeHTML(item.lastState)}</code></div>
+  `).join("") : `<p class="subtle">No monitors configured.</p>`;
+  $("#job-list").innerHTML = state.jobs.length ? state.jobs.map(item => `
+    <div class="compact-item"><div><strong>${escapeHTML(item.name)}</strong><span class="subtle">${escapeHTML(item.jobType)} · server ${item.targetId}</span></div><code>v${item.currentVersion}</code></div>
+  `).join("") : `<p class="subtle">No jobs submitted.</p>`;
+  $("#approval-list").innerHTML = state.approvals.length ? state.approvals.map(item => `
+    <div class="compact-item"><div><strong>${escapeHTML(item.operation)}</strong><span class="subtle">${escapeHTML(item.reason || item.risk)}</span></div><code>${escapeHTML(item.status)}</code></div>
+  `).join("") : `<p class="subtle">No pending approvals.</p>`;
+}
+
+function statusFromCheck(check = {}) {
+  if (check.status) return check.status;
+  return {
+    hostname: check.hostname || "",
+    os: check.os || "",
+    kernel: check.kernel || "",
+    uptime: check.uptime || "",
+    latencyMs: check.latencyMs || 0,
+    legacyDisk: check.disk || "",
+    filesystems: [], blockDevices: [], networkInterfaces: []
+  };
+}
+
+function openServerDetails(server, check = null) {
+  state.details = {
+    server: { ...server },
+    tab: "overview",
+    status: check ? statusFromCheck(check) : null,
+    services: null,
+    failedServices: null,
+    logs: null,
+    history: null
+  };
+  if (check) {
+    state.details.server.lastCheckedAt = new Date().toISOString();
+    state.details.server.lastError = check.error || "";
+    state.details.server.lastStatus = check.ok === false ? "offline" : "online";
+  }
+  $("#details-title").textContent = server.name;
+  $("#details-subtitle").textContent = `${server.username}@${server.host}:${server.port}`;
+  detailsDialog.querySelectorAll("[data-details-tab]").forEach(button =>
+    button.classList.toggle("active", button.dataset.detailsTab === "overview")
+  );
+  detailsDialog.showModal();
+  loadDetailsTab("overview", !state.details.status);
+}
+
+function overviewMarkup(server, status) {
+  if (!status) return `<div class="details-state">No live status has been collected.</div>`;
+  const disk = status.rootDisk
+    ? `${formatBytes(status.rootDisk.usedBytes)} / ${formatBytes(status.rootDisk.totalBytes)} (${Number(status.rootDisk.usedPercent || 0).toFixed(1)}%)`
+    : (status.legacyDisk || "Unavailable");
+  const failedCount = state.details.failedServices?.length || 0;
+  const health = healthSummary(status, failedCount);
+  return `<div class="server-summary-header">
+    <div><strong>${escapeHTML(server.name)}</strong><span>${escapeHTML(status.os || "Unknown OS")}</span><span>${Number(status.cpu?.cores || 0)} CPU cores · ${formatBytes(status.memory?.totalBytes)} RAM · ${formatBytes(status.rootDisk?.totalBytes)} disk</span></div>
+    <div><small>HEALTH</small><strong>${escapeHTML(health.label)}</strong><small>LAST CHECK</small><span>${escapeHTML(relativeTime(server.lastCheckedAt || status.collectedAt))}</span></div>
+  </div>
+  ${failedCount ? `<button class="failed-services-warning" data-show-failed-services>${failedCount} failed service${failedCount === 1 ? "" : "s"} detected</button>` : ""}
+  <section class="health-score-card"><div><small>SERVER HEALTH SCORE</small><strong>${health.score}<span>/100</span></strong></div><div class="health-checks">${health.checks.map(item => `<span><b>${item.name}</b><i class="health-${item.state.toLowerCase()}">${item.state}</i></span>`).join("")}</div></section>
+  <div class="overview-grid">
+    <article><small>STATUS</small><strong class="status-${escapeHTML(server.lastStatus || "unknown")}">${escapeHTML(server.lastStatus || "unknown")}</strong></article>
+    <article><small>HOSTNAME</small><strong>${escapeHTML(status.hostname || "Unavailable")}</strong></article>
+    <article><small>OPERATING SYSTEM</small><strong>${escapeHTML(status.os || "Unavailable")}</strong></article>
+    <article><small>KERNEL</small><strong>${escapeHTML(status.kernel || "Unavailable")}</strong></article>
+    <article><small>UPTIME</small><strong>${escapeHTML(status.uptime || "Unavailable")}</strong></article>
+    <article><small>LATENCY</small><strong>${Number(status.latencyMs || 0)} ms</strong></article>
+    <article><small>ROOT DISK</small><strong>${escapeHTML(disk)}</strong></article>
+    <article><small>LAST CHECKED</small><strong>${escapeHTML(formatDate(server.lastCheckedAt || status.collectedAt))}</strong></article>
+    <article class="wide"><small>LAST ERROR</small><strong class="${server.lastError ? "danger-text" : ""}">${escapeHTML(server.lastError || "None")}</strong></article>
+  </div>`;
+}
+
+function healthSummary(status, failedCount) {
+  const checks = [
+    { name: "CPU", value: Number(status.cpu?.usedPercent || 0) },
+    { name: "Memory", value: Number(status.memory?.usedPercent || 0) },
+    { name: "Disk", value: Number(status.rootDisk?.usedPercent || 0) }
+  ].map(item => ({ ...item, state: item.value >= 90 ? "CRITICAL" : item.value >= 75 ? "WARNING" : "OK" }));
+  checks.push({ name: "Services", state: failedCount ? "WARNING" : "OK" });
+  let score = 100;
+  for (const item of checks) score -= item.state === "CRITICAL" ? 25 : item.state === "WARNING" ? 10 : 0;
+  score = Math.max(0, score);
+  return { score, checks, label: score >= 90 ? "Good" : score >= 70 ? "Warning" : "Critical" };
+}
+
+function hardwareMarkup(status) {
+  if (!status) return `<div class="details-state">Hardware status has not been loaded.</div>`;
+  const memory = status.memory || {};
+  const swap = status.swap || {};
+  const load = status.load || {};
+  const loads = [
+    ["1 minute", Number(load.oneMinute || 0)],
+    ["5 minutes", Number(load.fiveMinutes || 0)],
+    ["15 minutes", Number(load.fifteenMinutes || 0)]
+  ];
+  const loadScale = Math.max(Number(status.cpu?.threads || 1), ...loads.map(item => item[1]), 1);
+  return `<div class="details-section">
+    <div class="overview-grid hardware-grid">
+      <article class="wide"><small>CPU MODEL</small><strong>${escapeHTML(status.cpu?.model || "Unavailable")}</strong></article>
+      <article><small>VENDOR</small><strong>${escapeHTML(status.cpu?.vendor || "Unavailable")}</strong></article>
+      <article><small>ARCHITECTURE</small><strong>${escapeHTML(status.cpu?.architecture || "Unavailable")}</strong></article>
+      <article><small>PHYSICAL CORES</small><strong>${Number(status.cpu?.cores || 0)}</strong></article>
+      <article><small>THREADS</small><strong>${Number(status.cpu?.threads || 0)}</strong></article>
+      <article><small>CPU USAGE</small><strong>${Number(status.cpu?.usedPercent || 0).toFixed(1)}%</strong>${usageBar(status.cpu?.usedPercent)}</article>
+      <article><small>CPU TEMPERATURE</small><strong>${status.cpu?.temperatureC == null ? "Unavailable" : `${Number(status.cpu.temperatureC).toFixed(1)} °C`}</strong></article>
+      <article><small>PROCESSES</small><strong>${Number(status.processCount || 0)}</strong></article>
+      <article><small>RAM USED</small><strong>${formatBytes(memory.usedBytes)} / ${formatBytes(memory.totalBytes)}</strong><span>${Number(memory.usedPercent || 0).toFixed(1)}% · ${formatBytes(memory.availableBytes)} available · ${formatBytes(memory.cachedBytes)} cached</span>${usageBar(memory.usedPercent)}</article>
+      <article><small>SWAP USED</small><strong>${formatBytes(swap.usedBytes)} / ${formatBytes(swap.totalBytes)}</strong><span>${Number(swap.usedPercent || 0).toFixed(1)}%</span></article>
+    </div>
+    <section class="load-chart" aria-label="System load averages">
+      <h3>System load</h3>
+      ${loads.map(([label, value]) => `<div class="load-row"><span>${label}</span><div class="load-track"><i style="width:${Math.min(100, value / loadScale * 100).toFixed(1)}%"></i></div><strong>${value.toFixed(2)}</strong></div>`).join("")}
+      <small>Scale: ${loadScale.toFixed(2)} (${Number(status.cpu?.threads || 0)} logical threads)</small>
+    </section>
+    ${processTable("Top CPU processes", status.topCPUProcesses || [])}
+    ${processTable("Top memory processes", status.topMemoryProcesses || [])}
+  </div>`;
+}
+
+function processTable(title, processes) {
+  return `<section class="process-section"><h3>${escapeHTML(title)}</h3>${processes.length ? `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>PID</th><th>User</th><th>Process</th><th>CPU</th><th>Memory</th><th>RSS</th></tr></thead><tbody>${processes.map(item => `<tr><td>${Number(item.pid)}</td><td>${escapeHTML(item.user)}</td><td><code>${escapeHTML(item.name)}</code></td><td>${Number(item.cpuPercent || 0).toFixed(1)}%</td><td>${Number(item.memoryPercent || 0).toFixed(1)}%</td><td>${formatBytes(item.rssBytes)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="details-state compact">No safe process summary is available.</div>`}</section>`;
+}
+
+function usageBar(value) {
+  const percent = Math.max(0, Math.min(100, Number(value || 0)));
+  const level = percent >= 90 ? "critical" : percent >= 75 ? "warning" : "normal";
+  return `<div class="usage-track" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent.toFixed(1)}"><i class="${level}" style="width:${percent.toFixed(1)}%"></i></div>`;
+}
+
+function storageMarkup(status) {
+  const filesystems = status?.filesystems || [];
+  const devices = status?.blockDevices || [];
+  return `<div class="details-section">
+    <h3>Filesystems</h3>
+    ${filesystems.length ? `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Mount</th><th>Filesystem</th><th>Type</th><th>Used</th><th>Available</th><th>Usage</th></tr></thead><tbody>
+      ${filesystems.map(item => `<tr><td><code>${escapeHTML(item.mountpoint)}</code></td><td>${escapeHTML(item.filesystem)}</td><td>${escapeHTML(item.type || "—")}</td><td>${formatBytes(item.usedBytes)} / ${formatBytes(item.totalBytes)}</td><td>${formatBytes(item.availableBytes)}</td><td><span>${Number(item.usedPercent || 0).toFixed(1)}%</span>${usageBar(item.usedPercent)}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="details-state compact">No filesystem data returned.</div>`}
+    <h3>Block devices</h3>
+    ${devices.length ? `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Device</th><th>Parent</th><th>Type</th><th>Size</th><th>Filesystem</th><th>Mountpoints</th></tr></thead><tbody>
+      ${devices.map(item => `<tr><td><code>${escapeHTML(item.name)}</code></td><td>${escapeHTML(item.parent || "—")}</td><td>${escapeHTML(item.type)}</td><td>${formatBytes(item.sizeBytes)}</td><td>${escapeHTML(item.filesystem || "—")}</td><td>${escapeHTML((item.mountpoints || []).join(", ") || "—")}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="details-state compact">No block-device data returned.</div>`}
+  </div>`;
+}
+
+function networkMarkup(status) {
+  const interfaces = status?.networkInterfaces || [];
+  if (!interfaces.length) return `<div class="details-state">No network interfaces returned.</div>`;
+  return `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Interface</th><th>State</th><th>MAC</th><th>Addresses</th><th>Received</th><th>Transmitted</th></tr></thead><tbody>
+    ${interfaces.map(item => `<tr><td><code>${escapeHTML(item.name)}</code></td><td>${escapeHTML(item.state || "unknown")}</td><td><code>${escapeHTML(item.mac || "—")}</code></td><td>${(item.addresses || []).map(address => `<code>${escapeHTML(address.address)}/${Number(address.prefixLength)}</code>`).join("<br>") || "—"}</td><td>${formatBytes(item.rxBytes)}</td><td>${formatBytes(item.txBytes)}</td></tr>`).join("")}
+  </tbody></table></div>`;
+}
+
+function servicesMarkup(services, failedServices) {
+  return `<div class="details-toolbar">
+      <input id="service-filter" placeholder="Filter service name" maxlength="128">
+      <select id="service-state"><option value="all">All services</option><option value="active">Running only</option><option value="failed">Failed only</option><option value="enabled">Enabled only</option></select>
+      <select id="service-category"><option value="all">All categories</option><option value="web">Web</option><option value="database">Database</option><option value="docker">Docker</option><option value="system">System</option><option value="other">Other</option></select>
+      <button class="button button-quiet" id="service-apply">Apply</button>
+    </div>
+    <section class="failed-summary"><strong>Failed services: ${failedServices?.length || 0}</strong>${failedServices?.length ? `<button class="button button-quiet" data-services-failed-only>Show failed only</button><ul>${failedServices.map(item => `<li><code>${escapeHTML(item.name)}</code></li>`).join("")}</ul>` : `<span>No failed services detected.</span>`}</section>
+    ${services?.length ? `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Service</th><th>Category</th><th>Description</th><th>Load</th><th>Active</th><th>Enabled</th><th>Substate</th></tr></thead><tbody>
+      ${services.map(item => `<tr><td><code>${escapeHTML(item.name)}</code></td><td><span class="status-badge service-category-${escapeHTML(item.category)}">${escapeHTML(item.category || "other")}</span></td><td>${escapeHTML(item.description || "—")}</td><td>${escapeHTML(item.loadState)}</td><td><span class="status-badge service-state-${escapeHTML(item.activeState)}">${escapeHTML(item.activeState)}</span></td><td><span class="status-badge service-enabled-${escapeHTML(item.enabledState)}">${escapeHTML(item.enabledState || "unknown")}</span></td><td>${escapeHTML(item.subState)}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="details-state compact">No services match this filter.</div>`}`;
+}
+
+function logsMarkup(entries) {
+  return `<div class="details-toolbar">
+      <input id="log-service" placeholder="Service, for example nginx" maxlength="128">
+      <select id="log-scope"><option value="system" selected>System/service logs only</option><option value="application">Application logs (sanitized)</option></select>
+      <select id="log-severity"><option value="info" selected>INFO and above</option><option value="warn">WARN and above</option><option value="error">ERROR and above</option><option value="critical">CRITICAL only</option></select>
+      <label class="debug-toggle"><input type="checkbox" id="log-debug"> Show debug logs</label>
+      <select id="log-lines"><option>50</option><option selected>100</option><option>200</option></select>
+      <select id="log-range"><option value="15">Last 15 minutes</option><option value="60" selected>Last hour</option><option value="360">Last 6 hours</option><option value="1440">Last 24 hours</option></select>
+      <button class="button button-quiet" id="logs-apply">Load logs</button>
+    </div>
+    <p class="details-notice">Safe mode excludes HTTP access-event dumps by default. Authentication logs are blocked, and request headers, identities, addresses, credentials, tokens, cookies, and secrets are removed or redacted server-side.</p>
+    ${entries?.length ? `<div class="journal-list">${entries.map(item => `<article><time>${escapeHTML(formatDate(item.timestamp))}</time><code>${escapeHTML(item.service || "system")}</code><span class="journal-priority">${escapeHTML(item.priority || "")}</span><p>${escapeHTML(item.message)}</p></article>`).join("")}</div>` : `<div class="details-state compact">No safe journal entries matched this request.</div>`}`;
+}
+
+function historyMarkup(history) {
+  if (!history?.length) return `<div class="details-state">No monitoring history is available.</div>`;
+  return `<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Checked</th><th>State</th><th>Latency</th><th>Disk</th><th>Hostname</th><th>Error</th></tr></thead><tbody>
+    ${history.map(item => `<tr><td>${escapeHTML(formatDate(item.checkedAt))}</td><td>${escapeHTML(item.state)}</td><td>${Number(item.latencyMs || 0)} ms</td><td>${item.diskPercent ? `${Number(item.diskPercent).toFixed(1)}%` : "—"}</td><td>${escapeHTML(item.hostname || "—")}</td><td class="danger-text">${escapeHTML(item.errorSummary || "")}</td></tr>`).join("")}
+  </tbody></table></div>`;
+}
+
+function renderDetails() {
+  const { server, tab, status, services, failedServices, logs, history } = state.details;
+  if (!server) return;
+  if (tab === "overview") detailsContent.innerHTML = overviewMarkup(server, status);
+  if (tab === "hardware") detailsContent.innerHTML = hardwareMarkup(status);
+  if (tab === "storage") detailsContent.innerHTML = storageMarkup(status);
+  if (tab === "network") detailsContent.innerHTML = networkMarkup(status);
+  if (tab === "services") detailsContent.innerHTML = servicesMarkup(services || [], failedServices || []);
+  if (tab === "logs") detailsContent.innerHTML = logsMarkup(logs || []);
+  if (tab === "history") detailsContent.innerHTML = historyMarkup(history || []);
+}
+
+async function loadDetailsTab(tab, force = false) {
+  const details = state.details;
+  if (!details.server) return;
+  const serviceName = $("#service-filter")?.value.trim() || "";
+  const selectedServiceState = $("#service-state")?.value || "all";
+  const selectedServiceCategory = $("#service-category")?.value || "all";
+  const logService = $("#log-service")?.value.trim() || "";
+  const selectedLogScope = $("#log-scope")?.value || "system";
+  const selectedLogSeverity = $("#log-severity")?.value || "info";
+  const includeDebug = $("#log-debug")?.checked || false;
+  const selectedLogLines = $("#log-lines")?.value || "100";
+  const selectedLogRange = $("#log-range")?.value || "60";
+  details.tab = tab;
+  detailsDialog.querySelectorAll("[data-details-tab]").forEach(button =>
+    button.classList.toggle("active", button.dataset.detailsTab === tab)
+  );
+  detailsContent.innerHTML = `<div class="details-state loading-state"><span class="loading-spinner"></span>Loading ${escapeHTML(tab)}…</div>`;
+  try {
+    if (["overview", "hardware", "storage", "network"].includes(tab)) {
+      if (force || !details.status) {
+        const result = await api(`/api/servers/${details.server.id}/status`);
+        details.status = result.status;
+        details.server = result.server || details.server;
+      }
+      if (tab === "overview" && (force || !details.failedServices)) {
+        const result = await api(`/api/servers/${details.server.id}/services?state=failed`);
+        details.failedServices = result.failedServices || result.services || [];
+      }
+    } else if (tab === "services") {
+      if (force || !details.services) {
+        const result = await api(`/api/servers/${details.server.id}/services?name=${encodeURIComponent(serviceName)}&state=${encodeURIComponent(selectedServiceState)}&category=${encodeURIComponent(selectedServiceCategory)}`);
+        details.services = result.services || [];
+        details.failedServices = result.failedServices || [];
+      }
+    } else if (tab === "logs") {
+      if (force || !details.logs) {
+        const result = await api(`/api/servers/${details.server.id}/logs?service=${encodeURIComponent(logService)}&scope=${encodeURIComponent(selectedLogScope)}&severity=${encodeURIComponent(selectedLogSeverity)}&includeDebug=${includeDebug}&lines=${selectedLogLines}&sinceMinutes=${selectedLogRange}`);
+        details.logs = result.entries || [];
+      }
+    } else if (tab === "history") {
+      if (force || !details.history) {
+        const result = await api(`/api/servers/${details.server.id}/history?limit=100`);
+        details.history = result.history || [];
+      }
+    }
+    renderDetails();
+    if (tab === "services") {
+      if ($("#service-filter")) $("#service-filter").value = serviceName;
+      if ($("#service-state")) $("#service-state").value = selectedServiceState;
+      if ($("#service-category")) $("#service-category").value = selectedServiceCategory;
+    }
+    if (tab === "logs") {
+      if ($("#log-service")) $("#log-service").value = logService;
+      if ($("#log-scope")) $("#log-scope").value = selectedLogScope;
+      if ($("#log-severity")) $("#log-severity").value = selectedLogSeverity;
+      if ($("#log-debug")) $("#log-debug").checked = includeDebug;
+      if ($("#log-lines")) $("#log-lines").value = selectedLogLines;
+      if ($("#log-range")) $("#log-range").value = selectedLogRange;
+    }
+  } catch (error) {
+    detailsContent.innerHTML = detailError(error);
+  }
+}
+
+async function load(showErrors = true) {
+  try {
+    const [status, servers, audit, monitors, jobs, approvals] = await Promise.all([
+      api("/api/status"), api("/api/servers"),
+      can("audit.read") ? api("/api/audit?limit=50") : Promise.resolve({ events: [] }),
+      can("jobs.read") ? api("/api/monitors?limit=12") : Promise.resolve({ monitors: [] }),
+      can("jobs.read") ? api("/api/jobs?limit=12") : Promise.resolve({ jobs: [] }),
+      (can("operations.write") || can("operations.approve")) ? api("/api/approvals?status=pending&limit=12") : Promise.resolve({ approvals: [] })
+    ]);
+    state.status = status;
+    state.servers = servers.servers || [];
+    state.audit = audit.events || [];
+    state.monitors = monitors.monitors || [];
+    state.jobs = jobs.jobs || [];
+    state.approvals = approvals.approvals || [];
+    renderStatus();
+    renderServers();
+    renderAudit();
+    renderOperations();
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    if (showErrors) notify(error.message, true);
+  }
+}
+
+function updateCredentialFields() {
+  const key = form.elements.authType.value === "private_key";
+  form.querySelectorAll(".password-field").forEach(node => node.hidden = key);
+  form.querySelectorAll(".key-field").forEach(node => node.hidden = !key);
+  const changing = !state.editing || form.elements.changeCredential.checked;
+  form.querySelectorAll(".credential").forEach(node => {
+    node.style.opacity = changing ? "1" : ".42";
+    node.querySelectorAll("input, textarea").forEach(input => input.disabled = !changing);
+  });
+}
+
+function openForm(server = null) {
+  state.editing = server;
+  form.reset();
+  $("#form-error").hidden = true;
+  $("#dialog-title").textContent = server ? "Edit server" : "Add server";
+  form.querySelector(".change-credential").hidden = !server;
+  form.querySelector(".forget-key").hidden = !server?.hostFingerprint;
+  if (server) {
+    for (const field of ["name", "host", "port", "username", "authType", "tags", "notes"]) {
+      form.elements[field].value = server[field] ?? "";
+    }
+    form.elements.enabled.checked = server.enabled;
+    form.elements.changeCredential.checked = false;
+  } else {
+    form.elements.port.value = 22;
+    form.elements.enabled.checked = true;
+    form.elements.authType.value = "password";
+  }
+  updateCredentialFields();
+  dialog.showModal();
+  setTimeout(() => form.elements.name.focus(), 50);
+}
+
+async function saveServer(event) {
+  event.preventDefault();
+  const submitter = event.submitter;
+  if (submitter?.value === "cancel") {
+    dialog.close();
+    return;
+  }
+  const data = new FormData(form);
+  const editing = state.editing;
+  const changeCredential = !editing || form.elements.changeCredential.checked;
+  const payload = {
+    name: data.get("name"), host: data.get("host"), port: Number(data.get("port")),
+    username: data.get("username"), authType: data.get("authType"),
+    password: changeCredential ? data.get("password") : "",
+    privateKey: changeCredential ? data.get("privateKey") : "",
+    keyPassphrase: changeCredential ? data.get("keyPassphrase") : "",
+    tags: data.get("tags"), notes: data.get("notes"),
+    enabled: form.elements.enabled.checked,
+    keepCredentials: Boolean(editing && !changeCredential),
+    forgetHostKey: form.elements.forgetHostKey?.checked || false
+  };
+  const errorBox = $("#form-error");
+  const button = $("#save-server");
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    if (editing) {
+      await api(`/api/servers/${editing.id}`, {
+        method: "PUT", body: JSON.stringify(payload),
+        headers: { "If-Match": String(editing.revision) }
+      });
+    } else {
+      await api("/api/servers", { method: "POST", body: JSON.stringify(payload) });
+    }
+    clearServerSecrets();
+    dialog.close();
+    notify(editing ? "Server updated" : "Server added");
+    await load(false);
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Save server";
+  }
+}
+
+async function checkServer(server, button) {
+  button.disabled = true;
+  button.textContent = "Checking…";
+  try {
+    let result;
+    try {
+      result = await api(`/api/servers/${server.id}/check`, { method: "POST" });
+    } catch (error) {
+      if (!String(error.message).includes("host key is unapproved") ||
+          !confirm(`${error.message}\n\nApprove and pin this SSH host key?`)) throw error;
+      result = await api(`/api/servers/${server.id}/check?approveHostKey=true`, { method: "POST" });
+    }
+    notify(`${server.name} is online · ${result.check.latencyMs} ms · ${result.check.hostname || "hostname unavailable"}`);
+    openServerDetails(server, result.check);
+  } catch (error) {
+    notify(`${server.name}: ${error.message}`, true);
+  } finally {
+    await load(false);
+    button.disabled = false;
+    button.textContent = "Check";
+  }
+}
+
+async function deleteServer(server) {
+  const archive = confirm(`Archive “${server.name}” instead of deleting it permanently?\n\nOK = archive (recommended)\nCancel = consider permanent deletion`);
+  try {
+    if (archive) {
+      await api(`/api/servers/${server.id}/archive`, {
+        method: "POST", body: "{}", headers: { "If-Match": String(server.revision) }
+      });
+      notify("Server archived");
+    } else {
+      const typed = prompt(`Permanent deletion cannot be undone. Type the exact server name:\n${server.name}`);
+      if (typed !== server.name) return;
+      await api(`/api/servers/${server.id}`, {
+        method: "DELETE", body: JSON.stringify({ name: typed })
+      });
+      notify("Server deleted permanently");
+    }
+    await load(false);
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+
+function notify(message, isError = false) {
+  toast.textContent = message;
+  toast.className = `toast show${isError ? " error" : ""}`;
+  clearTimeout(notify.timer);
+  notify.timer = setTimeout(() => toast.className = "toast", 3600);
+}
+
+list.addEventListener("click", event => {
+  const button = event.target.closest("[data-action]");
+  if (!button) return;
+  const row = button.closest("[data-id]");
+  const server = state.servers.find(item => item.id === Number(row.dataset.id));
+  if (!server) return;
+  if (button.dataset.action === "details") openServerDetails(server);
+  if (button.dataset.action === "edit") openForm(server);
+  if (button.dataset.action === "check") checkServer(server, button);
+  if (button.dataset.action === "delete") deleteServer(server);
+});
+detailsDialog.addEventListener("click", event => {
+  const close = event.target.closest("[data-details-close]");
+  if (close) {
+    detailsDialog.close();
+    return;
+  }
+  const tab = event.target.closest("[data-details-tab]");
+  if (tab) {
+    loadDetailsTab(tab.dataset.detailsTab);
+    return;
+  }
+  if (event.target.closest("[data-details-refresh]")) {
+    loadDetailsTab(state.details.tab, true);
+    return;
+  }
+  if (event.target.closest("[data-show-failed-services]")) {
+    state.details.services = null;
+    loadDetailsTab("services", true).then(() => {
+      const stateSelect = $("#service-state");
+      if (stateSelect) {
+        stateSelect.value = "failed";
+        state.details.services = null;
+        loadDetailsTab("services", true);
+      }
+    });
+  }
+  if (event.target.closest("[data-services-failed-only]")) {
+    const stateSelect = $("#service-state");
+    if (stateSelect) stateSelect.value = "failed";
+    state.details.services = null;
+    loadDetailsTab("services", true);
+  }
+  if (event.target.closest("[data-export-report]")) exportServerReport();
+  if (event.target.closest("#service-apply")) {
+    state.details.services = null;
+    loadDetailsTab("services", true);
+    return;
+  }
+  if (event.target.closest("#logs-apply")) {
+    state.details.logs = null;
+    loadDetailsTab("logs", true);
+  }
+});
+detailsDialog.addEventListener("close", () => {
+  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null };
+  detailsContent.innerHTML = `<div class="details-state">Select a server to load details.</div>`;
+});
+
+async function exportServerReport() {
+  const server = state.details.server;
+  if (!server) return;
+  try {
+    const report = await api(`/api/servers/${server.id}/report`);
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `infraforge-server-${server.id}-report.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    notify("Server report exported.");
+  } catch (error) {
+    notify(error.message, true);
+  }
+}
+$("#add-server").addEventListener("click", () => openForm());
+$("#empty-add").addEventListener("click", () => openForm());
+$("#refresh").addEventListener("click", () => load());
+$("#search").addEventListener("input", event => { state.query = event.target.value.trim(); renderServers(); });
+$("#copy-endpoint").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(`${location.origin}/mcp`);
+  notify("MCP endpoint copied");
+});
+form.elements.authType.addEventListener("change", updateCredentialFields);
+form.elements.changeCredential.addEventListener("change", updateCredentialFields);
+form.addEventListener("submit", saveServer);
+dialog.querySelectorAll("[data-dialog-close]").forEach(button => {
+  button.addEventListener("click", () => dialog.close());
+});
+dialog.addEventListener("click", event => {
+  if (event.target === dialog) dialog.close();
+});
+dialog.addEventListener("close", clearServerSecrets);
+
+$("#login-form").addEventListener("submit", login);
+
+async function bootstrapUI() {
+  try {
+    const result = await api("/api/auth/me");
+    showApplication(result.actor);
+    await load();
+  } catch {
+    showLogin();
+  }
+}
+
+bootstrapUI();
+setInterval(() => { if (state.actor) load(false); }, 30000);

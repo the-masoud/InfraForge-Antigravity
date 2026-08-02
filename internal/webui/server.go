@@ -1,0 +1,1593 @@
+package webui
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/infraforge/infraforge/internal/domain"
+	"github.com/infraforge/infraforge/internal/identity"
+	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/sshx"
+	"github.com/infraforge/infraforge/internal/store"
+)
+
+//go:embed web/*
+var assets embed.FS
+
+type repository interface {
+	ListServers(context.Context) ([]domain.Server, error)
+	GetServer(context.Context, int64) (domain.Server, error)
+	GetServerSecret(context.Context, int64) (domain.ServerSecret, error)
+	CreateServer(context.Context, domain.ServerInput) (domain.Server, error)
+	UpdateServer(context.Context, int64, domain.ServerInput) (domain.Server, error)
+	DeleteServer(context.Context, int64) error
+	SaveCheck(context.Context, int64, domain.CheckResult) error
+	AddAudit(context.Context, *int64, string, string, string)
+	ListAudit(context.Context, int) ([]domain.AuditEvent, error)
+}
+
+type Server struct {
+	store        repository
+	ssh          *sshx.Manager
+	version      string
+	adminToken   string
+	mcpToken     string
+	networks     []netip.Prefix
+	startedAt    time.Time
+	logger       *slog.Logger
+	readiness    func() (bool, string)
+	identity     *identity.Service
+	secureCookie bool
+	policy       *controlpolicy.Service
+	externalURL  string
+}
+
+type SecurityOptions struct {
+	AdminToken      string
+	MCPToken        string
+	AllowedNetworks []netip.Prefix
+	Identity        *identity.Service
+	SecureCookie    bool
+	Policy          *controlpolicy.Service
+	ExternalURL     string
+}
+
+func New(
+	repository repository,
+	sshManager *sshx.Manager,
+	version, token string,
+	logger *slog.Logger,
+	readiness ...func() (bool, string),
+) *Server {
+	return NewSecure(repository, sshManager, version, SecurityOptions{
+		AdminToken: token,
+		MCPToken:   token,
+	}, logger, readiness...)
+}
+
+func NewSecure(
+	repository repository,
+	sshManager *sshx.Manager,
+	version string,
+	security SecurityOptions,
+	logger *slog.Logger,
+	readiness ...func() (bool, string),
+) *Server {
+	server := &Server{
+		store: repository, ssh: sshManager, version: version,
+		adminToken: security.AdminToken, mcpToken: security.MCPToken,
+		networks:  append([]netip.Prefix(nil), security.AllowedNetworks...),
+		startedAt: time.Now(), logger: logger, identity: security.Identity,
+		secureCookie: security.SecureCookie,
+		policy:       security.Policy,
+		externalURL:  strings.TrimRight(security.ExternalURL, "/"),
+	}
+	if len(readiness) > 0 {
+		server.readiness = readiness[0]
+	}
+	return server
+}
+
+func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "infraforge"})
+	})
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("POST /api/auth/login", s.login)
+	mux.HandleFunc("POST /api/auth/logout", s.logout)
+	mux.HandleFunc("GET /api/auth/me", s.me)
+	mux.HandleFunc("POST /api/auth/mfa/begin", s.beginMFA)
+	mux.HandleFunc("POST /api/auth/mfa/confirm", s.confirmMFA)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.oauthProtectedResource)
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.oauthAuthorizationServer)
+	mux.HandleFunc("POST /oauth/register", s.oauthRegister)
+	mux.HandleFunc("GET /oauth/authorize", s.oauthAuthorize)
+	mux.HandleFunc("POST /oauth/token", s.oauthToken)
+	mux.Handle("POST /mcp", mcpHandler)
+	mux.Handle("GET /mcp", mcpHandler)
+	mux.Handle("DELETE /mcp", mcpHandler)
+	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("GET /metrics", s.metrics)
+	mux.HandleFunc("GET /api/servers", s.listServers)
+	mux.HandleFunc("POST /api/servers", s.createServer)
+	mux.HandleFunc("GET /api/servers/{id}", s.getServer)
+	mux.HandleFunc("PUT /api/servers/{id}", s.updateServer)
+	mux.HandleFunc("DELETE /api/servers/{id}", s.deleteServer)
+	mux.HandleFunc("POST /api/servers/{id}/archive", s.archiveServer)
+	mux.HandleFunc("POST /api/servers/{id}/check", s.checkServer)
+	mux.HandleFunc("GET /api/servers/{id}/status", s.serverStatus)
+	mux.HandleFunc("GET /api/servers/{id}/services", s.serverServices)
+	mux.HandleFunc("GET /api/servers/{id}/logs", s.serverLogs)
+	mux.HandleFunc("GET /api/servers/{id}/report", s.serverReport)
+	mux.HandleFunc("GET /api/audit", s.listAudit)
+	mux.HandleFunc("GET /api/users", s.listUsers)
+	mux.HandleFunc("POST /api/users", s.createUser)
+	mux.HandleFunc("GET /api/tokens", s.listTokens)
+	mux.HandleFunc("POST /api/tokens", s.createToken)
+	mux.HandleFunc("DELETE /api/tokens/{id}", s.revokeToken)
+	mux.HandleFunc("GET /api/policies", s.listPolicies)
+	mux.HandleFunc("POST /api/policies", s.createPolicy)
+	mux.HandleFunc("GET /api/approvals", s.listApprovals)
+	mux.HandleFunc("POST /api/approvals", s.requestApproval)
+	mux.HandleFunc("POST /api/approvals/{id}/decision", s.decideApproval)
+	mux.HandleFunc("GET /api/monitors", s.listMonitors)
+	mux.HandleFunc("POST /api/monitors", s.createMonitor)
+	mux.HandleFunc("GET /api/monitors/{id}", s.getMonitor)
+	mux.HandleFunc("GET /api/servers/{id}/history", s.monitorHistory)
+	mux.HandleFunc("GET /api/jobs", s.listJobs)
+	mux.HandleFunc("POST /api/jobs", s.submitJob)
+	mux.HandleFunc("GET /api/job-runs/{id}", s.getJobRun)
+	mux.HandleFunc("POST /api/job-runs/{id}/cancel", s.cancelJobRun)
+	mux.HandleFunc("GET /api/alerts", s.listAlerts)
+	mux.HandleFunc("POST /api/alert-rules", s.createAlertRule)
+	mux.HandleFunc("POST /api/webhooks", s.createWebhook)
+
+	webFS, err := fs.Sub(assets, "web")
+	if err != nil {
+		panic(err)
+	}
+	fileServer := http.FileServer(http.FS(webFS))
+	mux.Handle("GET /", fileServer)
+	return s.recover(s.requestIDs(s.securityHeaders(s.networkAccess(s.authenticate(s.csrf(mux))))))
+}
+
+const sessionCookieName = "infraforge_session"
+const csrfCookieName = "infraforge_csrf"
+
+type loginInput struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	TOTP     string `json:"totp"`
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if s.identity == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "authentication_unavailable", "session authentication is unavailable")
+		return
+	}
+	var input loginInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	result, err := s.identity.Login(r.Context(), input.Username, input.Password, input.TOTP,
+		clientIP(r), r.UserAgent())
+	if err != nil {
+		writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username, password, or MFA code")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookieName, Value: result.SessionToken, Path: "/", HttpOnly: true,
+		Secure: s.secureCookie, SameSite: http.SameSiteStrictMode, Expires: result.ExpiresAt,
+		MaxAge: int(time.Until(result.ExpiresAt).Seconds()),
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name: csrfCookieName, Value: result.CSRFToken, Path: "/",
+		Secure: s.secureCookie, SameSite: http.SameSiteStrictMode, Expires: result.ExpiresAt,
+		MaxAge: int(time.Until(result.ExpiresAt).Seconds()),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user": result.Actor, "csrfToken": result.CSRFToken,
+		"mfaEnrollmentNeeded": result.MFAEnrollmentNeeded,
+	})
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && s.identity != nil {
+		_ = s.identity.Logout(r.Context(), cookie.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookieName, Value: "", Path: "/", HttpOnly: true,
+		Secure: s.secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: -1,
+	})
+	http.SetCookie(w, &http.Cookie{
+		Name: csrfCookieName, Value: "", Path: "/", Secure: s.secureCookie,
+		SameSite: http.SameSiteStrictMode, MaxAge: -1,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok {
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", "authentication required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"actor": actor})
+}
+
+func (s *Server) beginMFA(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok || actor.Type != "user" {
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", "authentication required")
+		return
+	}
+	secret, uri, err := s.identity.BeginTOTP(r.Context(), actor, "InfraForge")
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "mfa_setup_failed", "could not begin MFA enrollment")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"secret": secret, "uri": uri})
+}
+
+func (s *Server) confirmMFA(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok || actor.Type != "user" {
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", "authentication required")
+		return
+	}
+	var input struct {
+		Code string `json:"code"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if err := s.identity.ConfirmTOTP(r.Context(), actor, input.Code); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_mfa_code", "invalid MFA code")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"confirmed": true, "reauthenticationRequired": true})
+}
+
+func (s *Server) oauthProtectedResource(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resource":                 s.externalURL + "/mcp",
+		"authorization_servers":    []string{s.externalURL},
+		"bearer_methods_supported": []string{"header"},
+		"scopes_supported": []string{
+			"servers.read", "operations.read", "operations.write",
+			"jobs.read", "jobs.run",
+		},
+	})
+}
+
+func (s *Server) oauthAuthorizationServer(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                                s.externalURL,
+		"authorization_endpoint":                s.externalURL + "/oauth/authorize",
+		"token_endpoint":                        s.externalURL + "/oauth/token",
+		"registration_endpoint":                 s.externalURL + "/oauth/register",
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code"},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{"none"},
+	})
+}
+
+func (s *Server) oauthRegister(w http.ResponseWriter, r *http.Request) {
+	if s.identity == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "oauth_unavailable", "OAuth is unavailable")
+		return
+	}
+	var input struct {
+		ClientName   string   `json:"client_name"`
+		RedirectURIs []string `json:"redirect_uris"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if len(input.RedirectURIs) < 1 || len(input.RedirectURIs) > 5 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_redirect_uri", "one to five redirect URIs are required")
+		return
+	}
+	for _, raw := range input.RedirectURIs {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" ||
+			(parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackOAuthHost(parsed.Hostname()))) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect URIs require HTTPS except for loopback clients")
+			return
+		}
+	}
+	clientID, err := s.identity.RegisterOAuthClient(r.Context(), input.ClientName, input.RedirectURIs)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "registration_failed", "client registration failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"client_id": clientID, "client_name": input.ClientName,
+		"redirect_uris": input.RedirectURIs, "token_endpoint_auth_method": "none",
+	})
+}
+
+func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok {
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", "sign in to authorize this client")
+		return
+	}
+	query := r.URL.Query()
+	if query.Get("response_type") != "code" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
+		return
+	}
+	code, err := s.identity.AuthorizeOAuth(r.Context(), actor, query.Get("client_id"),
+		query.Get("redirect_uri"), query.Get("code_challenge"), query.Get("code_challenge_method"),
+		query.Get("scope"))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "authorization_failed", err.Error())
+		return
+	}
+	redirect, _ := url.Parse(query.Get("redirect_uri"))
+	values := redirect.Query()
+	values.Set("code", code)
+	if state := query.Get("state"); state != "" {
+		values.Set("state", state)
+	}
+	redirect.RawQuery = values.Encode()
+	http.Redirect(w, r, redirect.String(), http.StatusFound)
+}
+
+func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "invalid token request")
+		return
+	}
+	if r.Form.Get("grant_type") != "authorization_code" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code")
+		return
+	}
+	result, err := s.identity.ExchangeOAuthCode(r.Context(), r.Form.Get("code"),
+		r.Form.Get("client_id"), r.Form.Get("redirect_uri"), r.Form.Get("code_verifier"))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token": result.AccessToken, "refresh_token": result.RefreshToken,
+		"token_type": "Bearer", "expires_in": result.ExpiresIn, "scope": result.Scope,
+	})
+}
+
+func isLoopbackOAuthHost(host string) bool {
+	address := net.ParseIP(host)
+	return strings.EqualFold(host, "localhost") || address != nil && address.IsLoopback()
+}
+
+func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
+	ready, reason := true, ""
+	if s.readiness != nil {
+		ready, reason = s.readiness()
+	}
+	if ready {
+		writeJSON(w, http.StatusOK, map[string]any{"ready": true})
+		return
+	}
+	if reason == "" {
+		reason = "not_ready"
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "reason": reason})
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.read") {
+		return
+	}
+	servers, err := s.store.ListServers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	counts := map[string]int{"total": len(servers), "online": 0, "offline": 0, "unknown": 0}
+	for _, server := range servers {
+		switch server.LastStatus {
+		case "online":
+			counts["online"]++
+		case "offline":
+			counts["offline"]++
+		default:
+			counts["unknown"]++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": "InfraForge", "version": s.version,
+		"uptimeSeconds": int64(time.Since(s.startedAt).Seconds()),
+		"mcpEndpoint":   "/mcp", "authEnabled": s.adminToken != "" && s.mcpToken != "",
+		"adminAuthEnabled": s.adminToken != "", "mcpAuthEnabled": s.mcpToken != "",
+		"servers": counts,
+	})
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "audit.read") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	values, err := controls.Metrics(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "metrics_failed", "could not collect metrics")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	for name, value := range values {
+		fmt.Fprintf(w, "# TYPE infraforge_%s gauge\ninfraforge_%s %d\n", name, name, value)
+	}
+}
+
+func (s *Server) listServers(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.read") {
+		return
+	}
+	servers, err := s.store.ListServers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": servers})
+}
+
+func (s *Server) getServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.read") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	server, err := s.store.GetServer(r.Context(), id)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"server": server})
+}
+
+func (s *Server) createServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.manage") {
+		return
+	}
+	var input domain.ServerInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	server, err := s.store.CreateServer(r.Context(), input)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	s.store.AddAudit(r.Context(), &server.ID, "server_create", "success", "created server "+server.Name)
+	writeJSON(w, http.StatusCreated, map[string]any{"server": server})
+}
+
+func (s *Server) updateServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.manage") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	var input domain.ServerInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	revision, err := parseIfMatch(r.Header.Get("If-Match"))
+	if err != nil {
+		writeAPIError(w, http.StatusPreconditionRequired, "revision_required", "a valid If-Match revision is required")
+		return
+	}
+	input.Revision = revision
+	server, err := s.store.UpdateServer(r.Context(), id, input)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, err)
+		} else if errors.Is(err, store.ErrConflict) {
+			writeAPIError(w, http.StatusPreconditionFailed, "revision_conflict", err.Error())
+		} else {
+			writeError(w, http.StatusBadRequest, err)
+		}
+		return
+	}
+	s.store.AddAudit(r.Context(), &server.ID, "server_update", "success", "updated server "+server.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"server": server})
+}
+
+func (s *Server) deleteServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.manage") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	server, err := s.store.GetServer(r.Context(), id)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if input.Name != server.Name {
+		writeAPIError(w, http.StatusBadRequest, "confirmation_mismatch", "type the exact server name to confirm deletion")
+		return
+	}
+	if err := s.store.DeleteServer(r.Context(), id); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	s.store.AddAudit(r.Context(), nil, "server_delete", "success", "deleted server "+server.Name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) archiveServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "servers.manage") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	revision, err := parseIfMatch(r.Header.Get("If-Match"))
+	if err != nil {
+		writeAPIError(w, http.StatusPreconditionRequired, "revision_required", "a valid If-Match revision is required")
+		return
+	}
+	archiver, ok := s.store.(interface {
+		ArchiveServer(context.Context, int64, int64) error
+	})
+	if !ok {
+		writeAPIError(w, http.StatusNotImplemented, "archive_unavailable", "server archiving is unavailable")
+		return
+	}
+	if err := archiver.ArchiveServer(r.Context(), id, revision); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeAPIError(w, http.StatusPreconditionFailed, "revision_conflict", err.Error())
+		} else {
+			s.storeError(w, err)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) checkServer(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "operations.read") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	server, err := s.store.GetServerSecret(r.Context(), id)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	if s.policy == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "policy_unavailable", "policy service is unavailable")
+		return
+	}
+	actor, _ := identity.ActorFromContext(r.Context())
+	decision, err := s.policy.Authorize(r.Context(), actor, controlpolicy.Operation{
+		Name: "server_check", ServerID: server.ID, ServerName: server.Name,
+		Host: server.Host, Risk: "read",
+	}, 0)
+	if err != nil {
+		writeAPIError(w, http.StatusForbidden, "policy_denied", err.Error())
+		return
+	}
+	resolved, err := controlpolicy.ResolveAllowedTarget(r.Context(), server.Host, decision.TargetCIDRs)
+	if err != nil {
+		writeAPIError(w, http.StatusForbidden, "target_denied", err.Error())
+		return
+	}
+	event := auditForRequest(r, &id, "server_check", "started", "health check started")
+	event.PolicyDecision, event.PayloadDigest = decision.PolicyName, decision.Digest
+	if err := s.audit(r.Context(), event); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "operation was not started because audit recording failed")
+		return
+	}
+	server.Host = resolved.String()
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	result := s.ssh.CheckWithHostKeyApproval(ctx, server, r.URL.Query().Get("approveHostKey") == "true")
+	_ = s.store.SaveCheck(r.Context(), id, result)
+	status := "success"
+	if !result.OK {
+		status = "error"
+	}
+	s.store.AddAudit(r.Context(), &id, "server_check", status, summary(result.Error, "health check completed"))
+	code := http.StatusOK
+	if !result.OK {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, map[string]any{"check": result})
+}
+
+type controlStore interface {
+	ListUsers(context.Context) ([]domain.User, error)
+	CreateUser(context.Context, string, string, string, string, bool) (domain.User, error)
+	ListPolicies(context.Context) ([]domain.Policy, error)
+	CreatePolicy(context.Context, domain.Policy) (domain.Policy, error)
+	ListApprovals(context.Context, string, int) ([]domain.Approval, error)
+	GetApproval(context.Context, int64) (domain.Approval, error)
+	DecideApproval(context.Context, int64, domain.Actor, string, string) (domain.Approval, error)
+	ListMonitors(context.Context, int) ([]domain.Monitor, error)
+	GetMonitor(context.Context, int64) (domain.Monitor, error)
+	CreateMonitor(context.Context, domain.Monitor) (domain.Monitor, error)
+	MonitoringHistory(context.Context, int64, int64, int) ([]domain.MonitoringPoint, error)
+	ListJobs(context.Context, int) ([]domain.Job, error)
+	SubmitJob(context.Context, domain.Actor, string, string, int64, domain.JobSpec, string) (domain.Job, domain.JobRun, error)
+	ConfigureJobSchedule(context.Context, int64, string, string, string) (domain.Job, error)
+	GetJobRun(context.Context, int64, bool) (domain.JobRun, error)
+	JobRunOutput(context.Context, int64) (string, string, error)
+	CancelJobRun(context.Context, int64) error
+	ListServiceTokens(context.Context, int) ([]domain.ServiceToken, error)
+	CreateServiceToken(context.Context, string, string, *int64, []string, []int64, []string, int, time.Time, bool) (domain.ServiceToken, error)
+	RevokeServiceToken(context.Context, int64) error
+	Metrics(context.Context) (map[string]int64, error)
+	ListAlerts(context.Context, int) ([]domain.Alert, error)
+	CreateAlertRule(context.Context, store.AlertRule) (store.AlertRule, error)
+	CreateWebhook(context.Context, string, string, string) (domain.Webhook, error)
+}
+
+func (s *Server) controls(w http.ResponseWriter) (controlStore, bool) {
+	controls, ok := s.store.(controlStore)
+	if !ok {
+		writeAPIError(w, http.StatusNotImplemented, "feature_unavailable", "control-plane feature is unavailable")
+	}
+	return controls, ok
+}
+
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "users.manage") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	users, err := controls.ListUsers(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "users_read_failed", "could not read users")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "users.manage") {
+		return
+	}
+	var input struct {
+		Username    string `json:"username"`
+		DisplayName string `json:"displayName"`
+		Password    string `json:"password"`
+		Role        string `json:"role"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	hash, err := identity.HashPassword(input.Password)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_password", err.Error())
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	user, err := controls.CreateUser(r.Context(), input.Username, input.DisplayName, hash, input.Role, false)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "user_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": user})
+}
+
+func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "users.manage") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.ListServiceTokens(r.Context(), queryLimit(r))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "tokens_read_failed", "could not read service tokens")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": items})
+}
+
+func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "users.manage") {
+		return
+	}
+	var input struct {
+		Name           string   `json:"name"`
+		Permissions    []string `json:"permissions"`
+		ServerIDs      []int64  `json:"serverIds"`
+		SourceCIDRs    []string `json:"sourceCidrs"`
+		MaxConcurrency int      `json:"maxConcurrency"`
+		ExpiresInDays  int      `json:"expiresInDays"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if input.ExpiresInDays < 1 || input.ExpiresInDays > 365 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_expiry", "token expiry must be between 1 and 365 days")
+		return
+	}
+	for _, item := range input.SourceCIDRs {
+		if _, err := netip.ParsePrefix(item); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_source_cidr", "source CIDRs must be valid network prefixes")
+			return
+		}
+	}
+	raw, err := identity.NewServiceToken()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "token_create_failed", "could not create token")
+		return
+	}
+	actor, _ := identity.ActorFromContext(r.Context())
+	var userID *int64
+	if actor.Type == "user" {
+		userID = &actor.ID
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.CreateServiceToken(r.Context(), input.Name, raw, userID,
+		input.Permissions, input.ServerIDs, input.SourceCIDRs, input.MaxConcurrency,
+		time.Now().UTC().Add(time.Duration(input.ExpiresInDays)*24*time.Hour), false)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "token_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": item, "secret": raw})
+}
+
+func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "users.manage") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	if err := controls.RevokeServiceToken(r.Context(), id); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "policies.manage") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.ListPolicies(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "policies_read_failed", "could not read policies")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"policies": items})
+}
+
+func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "policies.manage") {
+		return
+	}
+	var input domain.Policy
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.CreatePolicy(r.Context(), input)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "policy_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"policy": item})
+}
+
+func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
+	if !requireAnyPermission(w, r, "operations.write", "operations.approve") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := controls.ListApprovals(r.Context(), r.URL.Query().Get("status"), limit)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "approvals_read_failed", "could not read approvals")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approvals": items})
+}
+
+func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "operations.approve") {
+		return
+	}
+	actor, _ := identity.ActorFromContext(r.Context())
+	var input struct {
+		Decision string `json:"decision"`
+		Comment  string `json:"comment"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.DecideApproval(r.Context(), id, actor, input.Decision, input.Comment)
+	if err != nil {
+		writeAPIError(w, http.StatusConflict, "approval_decision_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approval": item})
+}
+
+func (s *Server) requestApproval(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "operations.write") {
+		return
+	}
+	var input struct {
+		ServerID       int64    `json:"serverId"`
+		Operation      string   `json:"operation"`
+		Executable     string   `json:"executable"`
+		Arguments      []string `json:"arguments"`
+		Path           string   `json:"path"`
+		Risk           string   `json:"risk"`
+		Reason         string   `json:"reason"`
+		MaxRuns        int      `json:"maxRuns"`
+		ExpiresInHours int      `json:"expiresInHours"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if input.Operation == "" {
+		input.Operation = "server_run"
+	}
+	if input.Risk == "" {
+		input.Risk = "change"
+	}
+	if input.ExpiresInHours < 1 || input.ExpiresInHours > 24*30 {
+		input.ExpiresInHours = 24
+	}
+	server, err := s.store.GetServer(r.Context(), input.ServerID)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	actor, _ := identity.ActorFromContext(r.Context())
+	approval, err := s.policy.RequestApproval(r.Context(), actor, controlpolicy.Operation{
+		Name: input.Operation, ServerID: server.ID, ServerName: server.Name, Host: server.Host,
+		Executable: input.Executable, Arguments: input.Arguments, Path: input.Path,
+		Risk: input.Risk, Reason: input.Reason,
+	}, input.Reason, input.MaxRuns, time.Now().UTC().Add(time.Duration(input.ExpiresInHours)*time.Hour))
+	if err != nil {
+		writeAPIError(w, http.StatusForbidden, "approval_request_denied", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"approval": approval})
+}
+
+func (s *Server) listMonitors(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.ListMonitors(r.Context(), queryLimit(r))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "monitors_read_failed", "could not read monitors")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"monitors": items})
+}
+
+func (s *Server) getMonitor(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.GetMonitor(r.Context(), id)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"monitor": item})
+}
+
+func (s *Server) createMonitor(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.manage") {
+		return
+	}
+	var input domain.Monitor
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if input.TargetType == "" {
+		input.TargetType = "server"
+	}
+	if input.TargetType != "server" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported_target", "server-group monitor expansion is not enabled yet")
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.CreateMonitor(r.Context(), input)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "monitor_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"monitor": item})
+}
+
+func (s *Server) monitorHistory(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	serverID, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("cursor"), 10, 64)
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.MonitoringHistory(r.Context(), serverID, after, queryLimit(r))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "history_read_failed", "could not read monitoring history")
+		return
+	}
+	var next int64
+	if len(items) > 0 {
+		next = items[len(items)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"history": items, "nextCursor": next})
+}
+
+func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.ListJobs(r.Context(), queryLimit(r))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "jobs_read_failed", "could not read jobs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.run") {
+		return
+	}
+	var input struct {
+		Name          string         `json:"name"`
+		JobType       string         `json:"jobType"`
+		ServerID      int64          `json:"serverId"`
+		Spec          domain.JobSpec `json:"spec"`
+		ApprovalID    int64          `json:"approvalId"`
+		ScheduleKind  string         `json:"scheduleKind"`
+		ScheduleValue string         `json:"scheduleValue"`
+		Timezone      string         `json:"timezone"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	actor, _ := identity.ActorFromContext(r.Context())
+	server, err := s.store.GetServer(r.Context(), input.ServerID)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	risk := input.Spec.Risk
+	if input.JobType == "health_check" {
+		risk = "read"
+		input.Spec.Risk = risk
+	}
+	if risk == "" {
+		risk = "change"
+		input.Spec.Risk = risk
+	}
+	if input.ScheduleKind != "" && input.ScheduleKind != "manual" && risk != "read" {
+		writeAPIError(w, http.StatusBadRequest, "unsafe_schedule", "automatic schedules are limited to read-only jobs")
+		return
+	}
+	if err := store.ValidateSchedule(input.ScheduleKind, input.ScheduleValue, input.Timezone); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "schedule_invalid", err.Error())
+		return
+	}
+	if s.policy == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "policy_unavailable", "policy service is unavailable")
+		return
+	}
+	operationName := "server_run"
+	if input.JobType == "health_check" {
+		operationName = "server_check"
+	}
+	operation := controlpolicy.Operation{
+		Name: operationName, ServerID: server.ID, ServerName: server.Name, Host: server.Host,
+		Executable: input.Spec.Executable, Arguments: input.Spec.Arguments,
+		Path: input.Spec.WorkingDirectory, Risk: risk,
+	}
+	decision, err := s.policy.Authorize(r.Context(), actor, operation, input.ApprovalID)
+	if err != nil {
+		code := "policy_denied"
+		status := http.StatusForbidden
+		if errors.Is(err, controlpolicy.ErrApprovalRequired) {
+			code, status = "approval_required", http.StatusConflict
+		}
+		writeAPIError(w, status, code, err.Error())
+		return
+	}
+	var cidrs []string
+	for _, prefix := range decision.TargetCIDRs {
+		cidrs = append(cidrs, prefix.String())
+	}
+	input.Spec.TargetCIDRs = strings.Join(cidrs, ",")
+	input.Spec.ApprovalID = input.ApprovalID
+	if err := s.audit(r.Context(), auditForRequest(r, &server.ID, "job_submit", "queued", "durable job queued")); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "job was not queued because audit recording failed")
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	job, run, err := controls.SubmitJob(r.Context(), actor, input.Name, input.JobType,
+		input.ServerID, input.Spec, "manual")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "job_submit_failed", err.Error())
+		return
+	}
+	if input.ScheduleKind != "" && input.ScheduleKind != "manual" {
+		job, err = controls.ConfigureJobSchedule(r.Context(), job.ID, input.ScheduleKind,
+			input.ScheduleValue, input.Timezone)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "schedule_invalid", err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": job, "run": run, "jobId": job.ID, "runId": run.ID})
+}
+
+func (s *Server) getJobRun(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	run, err := controls.GetJobRun(r.Context(), id, false)
+	if err != nil {
+		s.storeError(w, err)
+		return
+	}
+	payload := map[string]any{"run": run}
+	if r.URL.Query().Get("output") == "1" && requirePermission(w, r, "operations.read") {
+		stdout, stderr, err := controls.JobRunOutput(r.Context(), id)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "output_read_failed", "could not decrypt retained output")
+			return
+		}
+		payload["stdout"], payload["stderr"] = stdout, stderr
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) cancelJobRun(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.run") {
+		return
+	}
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	if err := controls.CancelJobRun(r.Context(), id); err != nil {
+		writeAPIError(w, http.StatusConflict, "job_cancel_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"cancelRequested": true})
+}
+
+func (s *Server) listAlerts(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.read") {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	items, err := controls.ListAlerts(r.Context(), queryLimit(r))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "alerts_read_failed", "could not read alerts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"alerts": items})
+}
+
+func (s *Server) createAlertRule(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.manage") {
+		return
+	}
+	var input store.AlertRule
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.CreateAlertRule(r.Context(), input)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "alert_rule_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"rule": item})
+}
+
+func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "jobs.manage") {
+		return
+	}
+	var input struct {
+		Name   string `json:"name"`
+		URL    string `json:"url"`
+		Secret string `json:"secret"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	item, err := controls.CreateWebhook(r.Context(), input.Name, input.URL, input.Secret)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "webhook_create_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"webhook": item})
+}
+
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
+	if !requirePermission(w, r, "audit.read") {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events, err := s.store.ListAudit(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+}
+
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	if s.identity != nil {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if publicRoute(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			sourceIP := clientIP(r)
+			var actor domain.Actor
+			var csrfHash string
+			var authenticated bool
+			var releaseToken func()
+			if cookie, err := r.Cookie(sessionCookieName); err == nil {
+				if sessionActor, sessionCSRF, authErr := s.identity.AuthenticateSession(r.Context(), cookie.Value); authErr == nil {
+					actor, csrfHash, authenticated = sessionActor, sessionCSRF, true
+				}
+			}
+			if !authenticated {
+				if raw := bearerToken(r.Header.Get("Authorization")); raw != "" {
+					if tokenActor, release, authErr := s.identity.AcquireServiceToken(r.Context(), raw, sourceIP); authErr == nil {
+						actor, authenticated, releaseToken = tokenActor, true, release
+					} else if oauthActor, oauthErr := s.identity.AuthenticateOAuthToken(r.Context(), raw); oauthErr == nil {
+						actor, authenticated = oauthActor, true
+					}
+				}
+			}
+			if !authenticated {
+				challenge := `Bearer realm="InfraForge"`
+				if s.externalURL != "" {
+					challenge += `, resource_metadata="` + s.externalURL + `/.well-known/oauth-protected-resource"`
+				}
+				w.Header().Set("WWW-Authenticate", challenge)
+				writeAPIError(w, http.StatusUnauthorized, "authentication_required", "authentication required")
+				return
+			}
+			actor.SourceIP = sourceIP
+			actor.RequestID = requestID(r.Context())
+			if actor.Type == "user" && !actor.MFAVerified && !mfaEnrollmentRoute(r.URL.Path) {
+				writeAPIError(w, http.StatusForbidden, "mfa_required", "MFA enrollment or verification is required")
+				return
+			}
+			ctx := identity.WithActor(r.Context(), actor)
+			if csrfHash != "" {
+				ctx = context.WithValue(ctx, csrfContextKey{}, csrfHash)
+			}
+			if releaseToken != nil {
+				defer releaseToken()
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+	if s.adminToken == "" && s.mcpToken == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		expected := s.adminToken
+		mcpRequest := r.URL.Path == "/mcp"
+		if mcpRequest {
+			expected = s.mcpToken
+		}
+		if expected == "" {
+			writeError(w, http.StatusServiceUnavailable, errors.New("authentication is not configured"))
+			return
+		}
+		provided := bearerToken(r.Header.Get("Authorization"))
+		if !mcpRequest && provided == "" {
+			if username, password, ok := r.BasicAuth(); ok && username == "admin" {
+				provided = password
+			}
+		}
+		if !secureEqual(provided, expected) {
+			if mcpRequest {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="InfraForge MCP"`)
+			} else {
+				w.Header().Set("WWW-Authenticate", `Basic realm="InfraForge Admin", charset="UTF-8"`)
+			}
+			writeError(w, http.StatusUnauthorized, errors.New("authentication required"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func publicRoute(r *http.Request) bool {
+	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" ||
+		r.URL.Path == "/api/auth/login" || r.URL.Path == "/" ||
+		r.URL.Path == "/app.js" || r.URL.Path == "/styles.css" ||
+		r.URL.Path == "/favicon.ico" ||
+		strings.HasPrefix(r.URL.Path, "/.well-known/") ||
+		r.URL.Path == "/oauth/token" || r.URL.Path == "/oauth/register" {
+		return true
+	}
+	return false
+}
+
+func mfaEnrollmentRoute(path string) bool {
+	return path == "/api/auth/me" || path == "/api/auth/logout" ||
+		path == "/api/auth/mfa/begin" || path == "/api/auth/mfa/confirm"
+}
+
+func (s *Server) networkAccess(next http.Handler) http.Handler {
+	if len(s.networks) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			writeError(w, http.StatusForbidden, errors.New("client network is not allowed"))
+			return
+		}
+		address, err := netip.ParseAddr(host)
+		if err != nil {
+			writeError(w, http.StatusForbidden, errors.New("client network is not allowed"))
+			return
+		}
+		address = address.Unmap()
+		for _, prefix := range s.networks {
+			if prefix.Contains(address) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		writeError(w, http.StatusForbidden, errors.New("client network is not allowed"))
+	})
+}
+
+func bearerToken(header string) string {
+	scheme, value, found := strings.Cut(strings.TrimSpace(header), " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func secureEqual(provided, expected string) bool {
+	providedHash := sha256.Sum256([]byte(provided))
+	expectedHash := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) == 1
+}
+
+func (s *Server) csrf(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete) &&
+			r.URL.Path != "/api/auth/login" {
+			if csrfHash, ok := r.Context().Value(csrfContextKey{}).(string); ok {
+				if !identity.CSRFMatches(r.Header.Get("X-CSRF-Token"), csrfHash) {
+					writeAPIError(w, http.StatusForbidden, "csrf_failed", "request verification failed")
+					return
+				}
+			} else if r.Header.Get("X-InfraForge-Request") != "1" {
+				writeAPIError(w, http.StatusForbidden, "csrf_failed", "request verification failed")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type requestContextKey struct{}
+type csrfContextKey struct{}
+
+func (s *Server) requestIDs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+		if id == "" || len(id) > 100 {
+			var raw [16]byte
+			_, _ = rand.Read(raw[:])
+			id = hex.EncodeToString(raw[:])
+		}
+		w.Header().Set("X-Request-ID", id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestContextKey{}, id)))
+	})
+}
+
+func requestID(ctx context.Context) string {
+	value, _ := ctx.Value(requestContextKey{}).(string)
+	return value
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(host)
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+		if s.secureCookie {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/mcp" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) recover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				s.logger.Error("HTTP handler panic", "error", recovered)
+				writeError(w, http.StatusInternalServerError, errors.New("internal server error"))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) storeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, err)
+}
+
+func requirePermission(w http.ResponseWriter, r *http.Request, permission string) bool {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok {
+		// Compatibility path for tests and the deprecated token-only constructor.
+		return true
+	}
+	if !actor.Can(permission) {
+		writeAPIError(w, http.StatusForbidden, "permission_denied", "permission denied")
+		return false
+	}
+	return true
+}
+
+func requireAnyPermission(w http.ResponseWriter, r *http.Request, permissions ...string) bool {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok {
+		return true
+	}
+	for _, permission := range permissions {
+		if actor.Can(permission) {
+			return true
+		}
+	}
+	writeAPIError(w, http.StatusForbidden, "permission_denied", "permission denied")
+	return false
+}
+
+func queryLimit(r *http.Request) int {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit < 1 || limit > 200 {
+		return 50
+	}
+	return limit
+}
+
+func (s *Server) audit(ctx context.Context, event domain.AuditEvent) error {
+	if writer, ok := s.store.(interface {
+		WriteAudit(context.Context, domain.AuditEvent) error
+	}); ok {
+		return writer.WriteAudit(ctx, event)
+	}
+	s.store.AddAudit(ctx, event.ServerID, event.Action, event.Status, event.Summary)
+	return nil
+}
+
+func auditForRequest(r *http.Request, serverID *int64, action, status, summary string) domain.AuditEvent {
+	event := domain.AuditEvent{
+		ServerID: serverID, Action: action, Status: status, Summary: summary,
+		RequestID: requestID(r.Context()), SourceIP: clientIP(r), Outcome: status,
+	}
+	if actor, ok := identity.ActorFromContext(r.Context()); ok {
+		event.ActorType = actor.Type
+		if actor.ID != 0 {
+			id := actor.ID
+			event.ActorID = &id
+		}
+	}
+	return event
+}
+
+func parseIfMatch(value string) (int64, error) {
+	value = strings.TrimSpace(strings.Trim(value, `"`))
+	value = strings.TrimPrefix(value, "rev-")
+	revision, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || revision < 1 {
+		return 0, errors.New("invalid revision")
+	}
+	return revision, nil
+}
+
+func parseID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, errors.New("invalid server id"))
+		return 0, false
+	}
+	return id, true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 6<<20)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]any{"error": err.Error()})
+}
+
+func writeAPIError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": message, "code": code})
+}
+
+func summary(value, fallback string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fallback
+	}
+	if len(value) > 300 {
+		return value[:300]
+	}
+	return value
+}

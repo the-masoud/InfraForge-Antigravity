@@ -1,0 +1,130 @@
+package mcpserver
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+
+	"github.com/infraforge/infraforge/internal/domain"
+	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/sshx"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type fakeRepository struct{}
+
+func (fakeRepository) ListServers(context.Context) ([]domain.Server, error) {
+	return []domain.Server{{ID: 1, Name: "test", Enabled: true}}, nil
+}
+func (fakeRepository) GetServer(context.Context, int64) (domain.Server, error) {
+	return domain.Server{ID: 1, Name: "test", Enabled: true}, nil
+}
+func (fakeRepository) GetServerByName(context.Context, string) (domain.ServerSecret, error) {
+	return domain.ServerSecret{Server: domain.Server{ID: 1, Name: "test", Enabled: true}}, nil
+}
+func (fakeRepository) SaveCheck(context.Context, int64, domain.CheckResult) error { return nil }
+func (fakeRepository) AddAudit(context.Context, *int64, string, string, string)   {}
+
+func TestDisabledServerCannotReachRemoteMCPAuthorization(t *testing.T) {
+	service := &service{}
+	_, _, err := service.authorizeRemote(
+		context.Background(),
+		domain.ServerSecret{Server: domain.Server{ID: 7, Name: "disabled", Enabled: false}},
+		controlpolicy.Operation{Name: "server_check", Risk: "read"},
+		0,
+	)
+	if !errors.Is(err, controlpolicy.ErrDenied) {
+		t.Fatalf("disabled server authorization error = %v, want policy denial", err)
+	}
+}
+
+func TestToolCatalogAndAnnotations(t *testing.T) {
+	ctx := context.Background()
+	server := New(fakeRepository{}, sshx.New(nil), "test", slog.Default())
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	result, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Tools) != 16 {
+		t.Fatalf("got %d tools, want 16", len(result.Tools))
+	}
+	tools := make(map[string]*mcp.Tool)
+	for _, tool := range result.Tools {
+		tools[tool.Name] = tool
+	}
+	for _, name := range []string{
+		"servers_list", "server_get", "server_check", "server_exec",
+		"server_read_file", "server_list_directory", "server_write_file",
+		"server_run", "monitors_list", "monitor_get", "jobs_list", "job_submit",
+		"job_status", "job_cancel", "approvals_list", "approval_status",
+	} {
+		if tools[name] == nil {
+			t.Errorf("missing tool %q", name)
+		}
+	}
+	if !tools["server_read_file"].Annotations.ReadOnlyHint {
+		t.Error("read tool is not marked read-only")
+	}
+	if tools["server_exec"].Annotations.ReadOnlyHint {
+		t.Error("exec tool is incorrectly marked read-only")
+	}
+	if tools["server_exec"].Annotations.DestructiveHint == nil || !*tools["server_exec"].Annotations.DestructiveHint {
+		t.Error("exec tool is not marked destructive")
+	}
+}
+
+func TestViewerToolVisibilityAndServerSideDenial(t *testing.T) {
+	ctx := context.Background()
+	viewer := domain.Actor{
+		Type: "token", ID: 9,
+		Permissions: map[string]bool{
+			"servers.read": true, "operations.read": true, "jobs.read": true,
+		},
+	}
+	server := NewForActor(fakeRepository{}, sshx.New(nil), "test", slog.Default(), nil, viewer)
+	client := mcp.NewClient(&mcp.Implementation{Name: "viewer", Version: "1"}, nil)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+	result, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range result.Tools {
+		switch tool.Name {
+		case "server_exec", "server_run", "server_write_file", "job_submit", "job_cancel":
+			t.Fatalf("viewer was shown mutating tool %q", tool.Name)
+		}
+	}
+	if _, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
+		Name: "server_run",
+		Arguments: map[string]any{
+			"server": "test", "executable": "/bin/true",
+		},
+	}); err == nil {
+		t.Fatal("viewer called a hidden mutating tool")
+	}
+}
