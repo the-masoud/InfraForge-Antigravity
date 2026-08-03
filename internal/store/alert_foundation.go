@@ -361,6 +361,22 @@ const alertEventColumns = `id, event_key, instance_id, rule_id, server_id, event
 // AppendAlertEvent is the store's only transition-event mutation. The store
 // intentionally exposes no operation for editing or clearing event relationships.
 func (s *Store) AppendAlertEvent(ctx context.Context, event domain.AlertEvent) (domain.AlertEvent, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.AlertEvent{}, fmt.Errorf("begin alert event append: %w", err)
+	}
+	defer tx.Rollback()
+	created, err := appendAlertEventTx(ctx, tx, event)
+	if err != nil {
+		return domain.AlertEvent{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.AlertEvent{}, fmt.Errorf("commit alert event append: %w", err)
+	}
+	return created, nil
+}
+
+func appendAlertEventTx(ctx context.Context, tx *sql.Tx, event domain.AlertEvent) (domain.AlertEvent, error) {
 	if err := domain.ValidateAlertEvent(event); err != nil {
 		return domain.AlertEvent{}, err
 	}
@@ -370,11 +386,6 @@ func (s *Store) AppendAlertEvent(ctx context.Context, event domain.AlertEvent) (
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = time.Now().UTC()
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.AlertEvent{}, fmt.Errorf("begin alert event append: %w", err)
-	}
-	defer tx.Rollback()
 	rule, err := scanAlertRuleDefinition(tx.QueryRowContext(ctx,
 		`SELECT `+alertRuleDefinitionColumns+` FROM alert_rule_definitions WHERE id=?`, *event.RuleID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -427,9 +438,6 @@ func (s *Store) AppendAlertEvent(ctx context.Context, event domain.AlertEvent) (
 		`SELECT `+alertEventColumns+` FROM alert_transition_events WHERE id=?`, event.ID))
 	if err != nil {
 		return domain.AlertEvent{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.AlertEvent{}, fmt.Errorf("commit alert event append: %w", err)
 	}
 	return created, nil
 }
