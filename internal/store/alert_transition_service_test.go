@@ -74,17 +74,432 @@ func TestAlertTransitionNoOpDoesNotChangeInstance(t *testing.T) {
 	fixture := newPersistentTransitionFixture(t, "no-op", domain.AlertStateOK,
 		domain.AlertStatePending, domain.AlertEventPendingStarted)
 	defer fixture.Repository.Close()
+	prepared, err := fixture.Repository.UpdateAlertInstanceEvaluationCursor(
+		context.Background(), fixture.Instance.ID, fixture.Instance.Revision,
+		nil, &fixture.Request.Decision.EvaluatedAt, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.Instance = prepared
 	fixture.Request.Decision.NextState = domain.AlertStateOK
 	fixture.Request.Decision.Transition = nil
+	fixture.Request.Decision.Lifecycle = alertcore.LifecycleTimestamps{}
+	fixture.Request.Decision.ExpectedInstanceRevision = prepared.Revision
+	fixture.Request.SampleID = nil
+	fixture.Request.Decision.ObservedValue = nil
+	updatedAt := prepared.UpdatedAt
 
 	result, err := alertcore.NewTransitionService(fixture.Repository).Apply(context.Background(), fixture.Request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Status != alertcore.TransitionNoOp || result.Instance.Revision != fixture.Instance.Revision ||
-		result.Instance.State != fixture.Instance.State || countTransitionEvents(t, fixture.Repository) != 0 {
+		result.Instance.State != fixture.Instance.State || !result.Instance.UpdatedAt.Equal(updatedAt) ||
+		countTransitionEvents(t, fixture.Repository) != 0 {
 		t.Fatalf("no-op result = %+v", result)
 	}
+}
+
+func TestAlertPersistenceOnlyCheckpointLifecycleAndCursor(t *testing.T) {
+	fixture := newPersistentTransitionFixture(t, "checkpoint-lifecycle", domain.AlertStateFiring,
+		domain.AlertStateResolved, domain.AlertEventResolved)
+	defer fixture.Repository.Close()
+	service := alertcore.NewTransitionService(fixture.Repository)
+	now := fixture.Request.Decision.EvaluatedAt
+	recoveryStarted := now.Add(-time.Minute)
+
+	start := checkpointRequest(fixture, now, fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+	start.Decision.Lifecycle.RecoveryStartedAt = &recoveryStarted
+	started, err := service.Apply(context.Background(), start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpointResult(t, fixture.Repository, started, fixture.Instance.Revision+1)
+	if started.Instance.RecoveryStartedAt == nil || !started.Instance.RecoveryStartedAt.Equal(recoveryStarted) {
+		t.Fatalf("recovery start was not persisted: %+v", started.Instance)
+	}
+	if _, err := service.Apply(context.Background(), start); !errors.Is(err, ErrConflict) {
+		t.Fatalf("identical stale checkpoint error = %v", err)
+	}
+	if countTransitionEvents(t, fixture.Repository) != 0 {
+		t.Fatal("identical stale checkpoint created an event")
+	}
+
+	pendingObserved := 70.0
+	pending := start
+	pending.Decision.ExpectedInstanceRevision = started.Instance.Revision
+	pending.Decision.EvaluatedAt = now.Add(time.Second)
+	pending.Decision.ObservedValue = &pendingObserved
+	pending.Decision.Lifecycle.RecoveryStartedAt = &recoveryStarted
+	pendingResult, err := service.Apply(context.Background(), pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpointResult(t, fixture.Repository, pendingResult, started.Instance.Revision+1)
+	if pendingResult.Instance.RecoveryStartedAt == nil ||
+		!pendingResult.Instance.RecoveryStartedAt.Equal(recoveryStarted) ||
+		pendingResult.Instance.LastObservedValue == nil || *pendingResult.Instance.LastObservedValue != pendingObserved {
+		t.Fatalf("pending recovery checkpoint = %+v", pendingResult.Instance)
+	}
+
+	clear := pending
+	clear.Decision.ExpectedInstanceRevision = pendingResult.Instance.Revision
+	clear.Decision.EvaluatedAt = now.Add(2 * time.Second)
+	clear.Decision.Lifecycle.RecoveryStartedAt = nil
+	cleared, err := service.Apply(context.Background(), clear)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpointResult(t, fixture.Repository, cleared, pendingResult.Instance.Revision+1)
+	if cleared.Instance.RecoveryStartedAt != nil || cleared.Instance.State != domain.AlertStateFiring {
+		t.Fatalf("recovery evidence was not cleared: %+v", cleared.Instance)
+	}
+}
+
+func TestAlertPersistenceOnlyCheckpointMovesPendingBreachAndCursor(t *testing.T) {
+	fixture := newPersistentTransitionFixture(t, "checkpoint-pending", domain.AlertStatePending,
+		domain.AlertStateFiring, domain.AlertEventFiringStarted)
+	defer fixture.Repository.Close()
+	moved := fixture.Request.Decision.EvaluatedAt.Add(-2 * time.Minute)
+	observed := 88.0
+	request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+		fixture.Request.SampleID, &observed)
+	request.Decision.Lifecycle.FirstBreachAt = &moved
+
+	result, err := fixture.Repository.ApplyAlertTransition(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpointResult(t, fixture.Repository, result, fixture.Instance.Revision+1)
+	if result.Instance.State != domain.AlertStatePending || result.Instance.FirstBreachAt == nil ||
+		!result.Instance.FirstBreachAt.Equal(moved) || result.Instance.LastEvaluatedSampleID == nil ||
+		*result.Instance.LastEvaluatedSampleID != fixture.Sample.ID ||
+		result.Instance.LastObservedValue == nil || *result.Instance.LastObservedValue != observed {
+		t.Fatalf("pending checkpoint = %+v", result.Instance)
+	}
+}
+
+func TestAlertPersistenceOnlyCheckpointValidationAndRollback(t *testing.T) {
+	t.Run("stale instance revision", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-stale-instance", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.ExpectedInstanceRevision++
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stale instance checkpoint error = %v", err)
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("stale rule revision", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-stale-rule", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.ExpectedRuleRevision++
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stale rule checkpoint error = %v", err)
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("rule and instance mismatch", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-rule-mismatch", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		otherServer := createAlertTestServer(t, fixture.Repository, "checkpoint-rule-mismatch-other")
+		otherRule, err := fixture.Repository.CreateAlertRuleDefinition(context.Background(), alertTestRule(otherServer.ID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.RuleID = otherRule.ID
+		request.Decision.ExpectedRuleRevision = otherRule.Revision
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); err == nil {
+			t.Fatal("mismatched rule and instance were accepted")
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("deleted rule", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-deleted-rule", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.db.Exec(`DELETE FROM alert_rule_definitions WHERE id=?`, fixture.Rule.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); !errors.Is(err, ErrAlertRuleNotFound) {
+			t.Fatalf("deleted rule checkpoint error = %v", err)
+		}
+		if countTransitionEvents(t, fixture.Repository) != 0 {
+			t.Fatal("deleted rule checkpoint created an event")
+		}
+		assertAlertTestDatabaseHealthy(t, fixture.Repository)
+	})
+
+	t.Run("sample belongs to another server", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-cross-sample", domain.AlertStateOK,
+			domain.AlertStatePending, domain.AlertEventPendingStarted)
+		defer fixture.Repository.Close()
+		other := createAlertTestServer(t, fixture.Repository, "checkpoint-cross-sample-other")
+		sample := insertTransitionSample(t, fixture.Repository, other.ID,
+			fixture.Request.Decision.EvaluatedAt.Add(-time.Second))
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt, &sample.ID, floatPointerForStore(10))
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); err == nil {
+			t.Fatal("cross-server sample was accepted")
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("missing sample", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-missing-sample", domain.AlertStateOK,
+			domain.AlertStatePending, domain.AlertEventPendingStarted)
+		defer fixture.Repository.Close()
+		missing := int64(999999)
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt, &missing, floatPointerForStore(10))
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); err == nil {
+			t.Fatal("missing sample was accepted")
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("deleted sample", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-deleted-sample", domain.AlertStateOK,
+			domain.AlertStatePending, domain.AlertEventPendingStarted)
+		defer fixture.Repository.Close()
+		deleted := insertTransitionSample(t, fixture.Repository, fixture.Instance.ServerID,
+			fixture.Request.Decision.EvaluatedAt.Add(-time.Second))
+		if _, err := fixture.Repository.db.Exec(`DELETE FROM metrics_samples WHERE id=?`, deleted.ID); err != nil {
+			t.Fatal(err)
+		}
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			&deleted.ID, floatPointerForStore(10))
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); err == nil {
+			t.Fatal("deleted sample was accepted")
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("forced update failure", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-update-failure", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		if _, err := fixture.Repository.db.Exec(`
+			CREATE TRIGGER fail_alert_checkpoint_update
+			BEFORE UPDATE OF recovery_started_at ON alert_instances
+			BEGIN
+				SELECT RAISE(ABORT, 'forced checkpoint update failure');
+			END;`); err != nil {
+			t.Fatal(err)
+		}
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); err == nil {
+			t.Fatal("forced checkpoint failure was ignored")
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-cancel", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := fixture.Repository.ApplyAlertTransition(ctx, request); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled checkpoint error = %v", err)
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+
+	t.Run("disabled rule", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "checkpoint-disabled", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		disabled, err := fixture.Repository.DisableAlertRuleDefinition(
+			context.Background(), fixture.Rule.ID, fixture.Rule.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.ExpectedRuleRevision = disabled.Revision
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), request); !errors.Is(err, ErrConflict) {
+			t.Fatalf("disabled rule checkpoint error = %v", err)
+		}
+		assertTransitionUnchanged(t, fixture)
+	})
+}
+
+func TestConcurrentAlertCheckpointsApplyOnce(t *testing.T) {
+	for iteration := 0; iteration < 10; iteration++ {
+		fixture := newPersistentTransitionFixture(t, fmt.Sprintf("checkpoint-concurrent-%d", iteration),
+			domain.AlertStateFiring, domain.AlertStateResolved, domain.AlertEventResolved)
+		request := checkpointRequest(fixture, fixture.Request.Decision.EvaluatedAt,
+			fixture.Request.SampleID, fixture.Request.Decision.ObservedValue)
+		request.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(request.Decision.EvaluatedAt)
+		start := make(chan struct{})
+		errorsOut := make(chan error, 2)
+		var wait sync.WaitGroup
+		for range 2 {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				<-start
+				_, err := fixture.Repository.ApplyAlertTransition(context.Background(), request)
+				errorsOut <- err
+			}()
+		}
+		close(start)
+		wait.Wait()
+		close(errorsOut)
+		succeeded, conflicted := 0, 0
+		for err := range errorsOut {
+			switch {
+			case err == nil:
+				succeeded++
+			case errors.Is(err, ErrConflict):
+				conflicted++
+			default:
+				fixture.Repository.Close()
+				t.Fatalf("iteration %d checkpoint error = %v", iteration, err)
+			}
+		}
+		if succeeded != 1 || conflicted != 1 || countTransitionEvents(t, fixture.Repository) != 0 {
+			fixture.Repository.Close()
+			t.Fatalf("iteration %d: succeeded=%d conflicted=%d events=%d",
+				iteration, succeeded, conflicted, countTransitionEvents(t, fixture.Repository))
+		}
+		loaded, err := fixture.Repository.GetAlertInstance(context.Background(), fixture.Instance.ID)
+		if err != nil || loaded.Revision != fixture.Instance.Revision+1 || loaded.RecoveryStartedAt == nil {
+			fixture.Repository.Close()
+			t.Fatalf("iteration %d final instance = %+v, %v", iteration, loaded, err)
+		}
+		fixture.Repository.Close()
+	}
+}
+
+func TestEvaluatorCheckpointThenRecoveryTransition(t *testing.T) {
+	fixture := newPersistentTransitionFixture(t, "evaluator-checkpoint-resolve", domain.AlertStateFiring,
+		domain.AlertStateResolved, domain.AlertEventResolved)
+	defer fixture.Repository.Close()
+	service := alertcore.NewTransitionService(fixture.Repository)
+	now := fixture.Request.Decision.EvaluatedAt
+	recovering := 70.0
+	observation := alertcore.Observation{
+		Status: alertcore.ObservationValid, Identity: fmt.Sprintf("sample:%d", fixture.Sample.ID),
+		ObservedAt: fixture.Sample.Timestamp, ExpiresAt: now.Add(10 * time.Minute), Value: &recovering,
+	}
+
+	decision, err := alertcore.Evaluate(fixture.Rule, fixture.Instance, observation, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := service.Apply(context.Background(), alertcore.TransitionRequest{
+		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID, SampleID: &fixture.Sample.ID,
+		Decision: decision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint.Status != alertcore.TransitionCheckpointApplied ||
+		checkpoint.Instance.RecoveryStartedAt == nil || countTransitionEvents(t, fixture.Repository) != 0 {
+		t.Fatalf("recovery checkpoint = %+v", checkpoint)
+	}
+
+	boundary := now.Add(time.Duration(fixture.Rule.RecoveryDurationSeconds) * time.Second)
+	decision, err = alertcore.Evaluate(fixture.Rule, checkpoint.Instance, observation, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := service.Apply(context.Background(), alertcore.TransitionRequest{
+		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID, SampleID: &fixture.Sample.ID,
+		Decision: decision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Status != alertcore.TransitionApplied || resolved.Instance.State != domain.AlertStateResolved ||
+		resolved.Event == nil || resolved.Event.Type != domain.AlertEventResolved ||
+		countTransitionEvents(t, fixture.Repository) != 1 {
+		t.Fatalf("resolved result = %+v", resolved)
+	}
+}
+
+func TestUnknownObservationLifecycleCheckpointsSurviveReload(t *testing.T) {
+	t.Run("pending timer is paused", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "unknown-pending", domain.AlertStatePending,
+			domain.AlertStateFiring, domain.AlertEventFiringStarted)
+		defer fixture.Repository.Close()
+		lastEvaluated := fixture.Request.Decision.EvaluatedAt.Add(-30 * time.Second)
+		prepared, err := fixture.Repository.UpdateAlertInstanceEvaluationCursor(context.Background(),
+			fixture.Instance.ID, fixture.Instance.Revision, nil, &lastEvaluated, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := alertcore.Evaluate(fixture.Rule, prepared,
+			alertcore.Observation{Status: alertcore.ObservationMissing}, fixture.Request.Decision.EvaluatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := fixture.Repository.ApplyAlertTransition(context.Background(), alertcore.TransitionRequest{
+			RuleID: fixture.Rule.ID, InstanceID: prepared.ID, Decision: decision,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := fixture.Repository.GetAlertInstance(context.Background(), prepared.ID)
+		if err != nil || result.Status != alertcore.TransitionCheckpointApplied ||
+			reloaded.FirstBreachAt == nil || prepared.FirstBreachAt == nil ||
+			!reloaded.FirstBreachAt.Equal(prepared.FirstBreachAt.Add(30*time.Second)) {
+			t.Fatalf("paused pending instance = %+v, result=%+v, err=%v", reloaded, result, err)
+		}
+	})
+
+	t.Run("firing recovery evidence is cleared", func(t *testing.T) {
+		fixture := newPersistentTransitionFixture(t, "unknown-firing", domain.AlertStateFiring,
+			domain.AlertStateResolved, domain.AlertEventResolved)
+		defer fixture.Repository.Close()
+		now := fixture.Request.Decision.EvaluatedAt
+		start := checkpointRequest(fixture, now, fixture.Request.SampleID, floatPointerForStore(70))
+		start.Decision.Lifecycle.RecoveryStartedAt = timePointerForStore(now)
+		started, err := fixture.Repository.ApplyAlertTransition(context.Background(), start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := alertcore.Evaluate(fixture.Rule, started.Instance,
+			alertcore.Observation{Status: alertcore.ObservationInvalid}, now.Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleared, err := fixture.Repository.ApplyAlertTransition(context.Background(), alertcore.TransitionRequest{
+			RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID, Decision: decision,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := fixture.Repository.GetAlertInstance(context.Background(), fixture.Instance.ID)
+		if err != nil || cleared.Status != alertcore.TransitionCheckpointApplied ||
+			reloaded.RecoveryStartedAt != nil {
+			t.Fatalf("cleared recovery instance = %+v, result=%+v, err=%v", reloaded, cleared, err)
+		}
+	})
 }
 
 func TestAlertTransitionRevisionConflictAndDuplicateRetry(t *testing.T) {
@@ -128,8 +543,8 @@ func TestAlertTransitionRejectsPreviousStateMismatch(t *testing.T) {
 		Type: domain.AlertEventFiringStarted, FromState: domain.AlertStatePending,
 		ToState: domain.AlertStateFiring,
 	}
-	if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), fixture.Request); !errors.Is(err, ErrConflict) {
-		t.Fatalf("previous-state mismatch error = %v, want ErrConflict", err)
+	if _, err := fixture.Repository.ApplyAlertTransition(context.Background(), fixture.Request); err == nil {
+		t.Fatal("previous-state mismatch was accepted")
 	}
 	assertTransitionUnchanged(t, fixture)
 }
@@ -390,7 +805,66 @@ func countTransitionEvents(t *testing.T, repository *Store) int {
 	return count
 }
 
+func checkpointRequest(
+	fixture persistentTransitionFixture,
+	evaluatedAt time.Time,
+	sampleID *int64,
+	observedValue *float64,
+) alertcore.TransitionRequest {
+	decision := alertcore.EvaluationDecision{
+		NextState: fixture.Instance.State, Reason: alertcore.DecisionNoChange,
+		ExpectedRuleRevision:     fixture.Rule.Revision,
+		ExpectedInstanceRevision: fixture.Instance.Revision,
+		EvaluatedAt:              evaluatedAt, ObservedValue: observedValue,
+		Lifecycle: alertcore.LifecycleTimestamps{
+			FirstBreachAt:     fixture.Instance.FirstBreachAt,
+			FiringAt:          fixture.Instance.FiringAt,
+			RecoveryStartedAt: fixture.Instance.RecoveryStartedAt,
+			ResolvedAt:        fixture.Instance.ResolvedAt,
+		},
+	}
+	if sampleID != nil {
+		decision.ObservationStatus = alertcore.ObservationValid
+		decision.ObservationIdentity = fmt.Sprintf("sample:%d", *sampleID)
+		decision.ObservationTimestamp = fixture.Sample.Timestamp
+	} else {
+		decision.ObservationStatus = alertcore.ObservationMissing
+	}
+	return alertcore.TransitionRequest{
+		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID,
+		SampleID: sampleID, Decision: decision,
+	}
+}
+
+func assertCheckpointResult(t *testing.T, repository *Store, result alertcore.TransitionResult, revision int64) {
+	t.Helper()
+	if result.Status != alertcore.TransitionCheckpointApplied || result.Event != nil ||
+		result.Instance.Revision != revision || countTransitionEvents(t, repository) != 0 {
+		t.Fatalf("checkpoint result = %+v, events=%d", result, countTransitionEvents(t, repository))
+	}
+	assertAlertTestDatabaseHealthy(t, repository)
+}
+
+func insertTransitionSample(t *testing.T, repository *Store, serverID int64, timestamp time.Time) domain.MetricSample {
+	t.Helper()
+	sample := domain.MetricSample{ServerID: serverID, Timestamp: timestamp, CPUUsage: 10, MemoryTotal: 1}
+	if err := repository.InsertMetricSample(context.Background(), sample); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.db.QueryRowContext(context.Background(),
+		`SELECT id FROM metrics_samples WHERE server_id=? ORDER BY id DESC LIMIT 1`, serverID).
+		Scan(&sample.ID); err != nil {
+		t.Fatal(err)
+	}
+	return sample
+}
+
 func timePointerForStore(value time.Time) *time.Time {
+	copyOf := value
+	return &copyOf
+}
+
+func floatPointerForStore(value float64) *float64 {
 	copyOf := value
 	return &copyOf
 }

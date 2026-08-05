@@ -55,17 +55,17 @@ func (s *Store) ApplyAlertTransition(
 		return alertcore.TransitionResult{}, ErrConflict
 	}
 
-	intent := request.Decision.Transition
-	if intent == nil {
-		if instance.State != request.Decision.NextState {
-			return alertcore.TransitionResult{}, ErrConflict
-		}
+	classification, desired, err := alertcore.ClassifyTransitionDecision(instance, request)
+	if err != nil {
+		return alertcore.TransitionResult{}, err
+	}
+	if classification == alertcore.DecisionTrueNoOp {
 		if err := tx.Commit(); err != nil {
 			return alertcore.TransitionResult{}, fmt.Errorf("commit alert transition no-op: %w", err)
 		}
 		return alertcore.TransitionResult{Status: alertcore.TransitionNoOp, Instance: instance}, nil
 	}
-	if !rule.Enabled || instance.State != intent.FromState {
+	if !rule.Enabled {
 		return alertcore.TransitionResult{}, ErrConflict
 	}
 	if request.SampleID != nil {
@@ -80,19 +80,6 @@ func (s *Store) ApplyAlertTransition(
 		}
 	}
 
-	desired := instance
-	desired.State = request.Decision.NextState
-	desired.FirstBreachAt = request.Decision.Lifecycle.FirstBreachAt
-	desired.FiringAt = request.Decision.Lifecycle.FiringAt
-	desired.RecoveryStartedAt = request.Decision.Lifecycle.RecoveryStartedAt
-	desired.ResolvedAt = request.Decision.Lifecycle.ResolvedAt
-	desired.LastEvaluatedSampleID = request.SampleID
-	desired.LastEvaluatedAt = &request.Decision.EvaluatedAt
-	desired.LastObservedValue = request.Decision.ObservedValue
-	if err := domain.ValidateAlertInstance(desired); err != nil {
-		return alertcore.TransitionResult{}, fmt.Errorf("validate alert transition instance: %w", err)
-	}
-
 	result, err := tx.ExecContext(ctx, `
 		UPDATE alert_instances SET state=?, first_breach_at=?, firing_at=?, recovery_started_at=?,
 			resolved_at=?, last_evaluated_sample_id=?, last_evaluated_at=?, last_observed_value=?,
@@ -102,7 +89,7 @@ func (s *Store) ApplyAlertTransition(
 		nullableTime(desired.RecoveryStartedAt), nullableTime(desired.ResolvedAt),
 		desired.LastEvaluatedSampleID, nullableTime(desired.LastEvaluatedAt),
 		desired.LastObservedValue, formatTime(time.Now().UTC()), desired.ID,
-		request.Decision.ExpectedInstanceRevision, intent.FromState)
+		request.Decision.ExpectedInstanceRevision, instance.State)
 	if err != nil {
 		if isSQLiteContention(err) {
 			return alertcore.TransitionResult{}, ErrConflict
@@ -112,7 +99,21 @@ func (s *Store) ApplyAlertTransition(
 	if affected, _ := result.RowsAffected(); affected != 1 {
 		return alertcore.TransitionResult{}, ErrConflict
 	}
+	updated, err := scanAlertInstance(tx.QueryRowContext(ctx,
+		`SELECT `+alertInstanceColumns+` FROM alert_instances WHERE id=?`, instance.ID))
+	if err != nil {
+		return alertcore.TransitionResult{}, fmt.Errorf("load applied alert instance update: %w", err)
+	}
+	if classification == alertcore.DecisionCheckpoint {
+		if err := tx.Commit(); err != nil {
+			return alertcore.TransitionResult{}, fmt.Errorf("commit alert checkpoint: %w", err)
+		}
+		return alertcore.TransitionResult{
+			Status: alertcore.TransitionCheckpointApplied, Instance: updated,
+		}, nil
+	}
 
+	intent := request.Decision.Transition
 	fromState := intent.FromState
 	event := domain.AlertEvent{
 		EventKey: transitionEventKey(request), InstanceID: &instance.ID,
@@ -128,11 +129,6 @@ func (s *Store) ApplyAlertTransition(
 	createdEvent, err := appendAlertEventTx(ctx, tx, event)
 	if err != nil {
 		return alertcore.TransitionResult{}, fmt.Errorf("persist alert transition event: %w", err)
-	}
-	updated, err := scanAlertInstance(tx.QueryRowContext(ctx,
-		`SELECT `+alertInstanceColumns+` FROM alert_instances WHERE id=?`, instance.ID))
-	if err != nil {
-		return alertcore.TransitionResult{}, fmt.Errorf("load applied alert transition: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return alertcore.TransitionResult{}, fmt.Errorf("commit alert transition: %w", err)

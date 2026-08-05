@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/infraforge/infraforge/internal/domain"
 )
@@ -12,8 +13,17 @@ import (
 type TransitionStatus string
 
 const (
-	TransitionApplied TransitionStatus = "applied"
-	TransitionNoOp    TransitionStatus = "no_op"
+	TransitionNoOp              TransitionStatus = "no_op"
+	TransitionCheckpointApplied TransitionStatus = "checkpoint_applied"
+	TransitionApplied           TransitionStatus = "transition_applied"
+)
+
+type DecisionClassification string
+
+const (
+	DecisionTrueNoOp        DecisionClassification = "no_op"
+	DecisionCheckpoint      DecisionClassification = "checkpoint"
+	DecisionStateTransition DecisionClassification = "transition"
 )
 
 type TransitionRequest struct {
@@ -71,17 +81,26 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 	if decision.ObservedValue != nil && (math.IsNaN(*decision.ObservedValue) || math.IsInf(*decision.ObservedValue, 0)) {
 		return errors.New("alert transition observed value must be finite")
 	}
+	switch decision.ObservationStatus {
+	case ObservationValid:
+		if decision.ObservationIdentity == "" || decision.ObservationTimestamp.IsZero() {
+			return errors.New("valid alert decision requires observation identity and timestamp")
+		}
+		if decision.ObservationTimestamp.After(decision.EvaluatedAt) {
+			return errors.New("alert decision observation cannot follow evaluation time")
+		}
+	case ObservationMissing, ObservationInvalid:
+		if decision.ObservedValue != nil {
+			return errors.New("missing or invalid alert decision cannot contain an observed value")
+		}
+	default:
+		return fmt.Errorf("alert transition observation status %q is invalid", decision.ObservationStatus)
+	}
 	if decision.Transition == nil {
 		return nil
 	}
 	if decision.ObservationStatus != ObservationValid {
 		return errors.New("state transition requires a valid observation")
-	}
-	if decision.ObservationIdentity == "" || decision.ObservationTimestamp.IsZero() {
-		return errors.New("state transition requires observation identity and timestamp")
-	}
-	if decision.ObservationTimestamp.After(decision.EvaluatedAt) {
-		return errors.New("state transition observation cannot follow evaluation time")
 	}
 	intent := decision.Transition
 	if intent.ToState != decision.NextState {
@@ -92,6 +111,93 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 			intent.Type, intent.FromState, intent.ToState)
 	}
 	return nil
+}
+
+// ClassifyTransitionDecision compares a decision with the persisted instance.
+// Alert state changes require a matching event intent. Same-state lifecycle or
+// evaluation-cursor changes are checkpoints and deliberately create no event.
+func ClassifyTransitionDecision(
+	current domain.AlertInstance,
+	request TransitionRequest,
+) (DecisionClassification, domain.AlertInstance, error) {
+	if err := ValidateTransitionRequest(request); err != nil {
+		return "", domain.AlertInstance{}, err
+	}
+	if current.ID != request.InstanceID || current.RuleID != request.RuleID {
+		return "", domain.AlertInstance{}, errors.New("alert transition instance does not match the request")
+	}
+
+	desired := current
+	desired.State = request.Decision.NextState
+	desired.FirstBreachAt = cloneTime(request.Decision.Lifecycle.FirstBreachAt)
+	desired.FiringAt = cloneTime(request.Decision.Lifecycle.FiringAt)
+	desired.RecoveryStartedAt = cloneTime(request.Decision.Lifecycle.RecoveryStartedAt)
+	desired.ResolvedAt = cloneTime(request.Decision.Lifecycle.ResolvedAt)
+	desired.LastEvaluatedSampleID = cloneInt64(request.SampleID)
+	desired.LastEvaluatedAt = timePointer(request.Decision.EvaluatedAt)
+	desired.LastObservedValue = cloneFloat(request.Decision.ObservedValue)
+	if err := domain.ValidateAlertInstance(desired); err != nil {
+		return "", domain.AlertInstance{}, fmt.Errorf("validate desired alert instance: %w", err)
+	}
+
+	intent := request.Decision.Transition
+	stateChanged := current.State != desired.State
+	if intent == nil {
+		if stateChanged {
+			return "", domain.AlertInstance{}, errors.New("alert state change requires a transition intent")
+		}
+		if alertInstanceDecisionFieldsEqual(current, desired) {
+			return DecisionTrueNoOp, desired, nil
+		}
+		return DecisionCheckpoint, desired, nil
+	}
+	if !stateChanged {
+		return "", domain.AlertInstance{}, errors.New("transition intent requires an alert state change")
+	}
+	if intent.FromState != current.State || intent.ToState != desired.State {
+		return "", domain.AlertInstance{}, errors.New("transition intent states do not match the current and desired states")
+	}
+	return DecisionStateTransition, desired, nil
+}
+
+func alertInstanceDecisionFieldsEqual(left, right domain.AlertInstance) bool {
+	return left.State == right.State &&
+		timePointersEqual(left.FirstBreachAt, right.FirstBreachAt) &&
+		timePointersEqual(left.FiringAt, right.FiringAt) &&
+		timePointersEqual(left.RecoveryStartedAt, right.RecoveryStartedAt) &&
+		timePointersEqual(left.ResolvedAt, right.ResolvedAt) &&
+		int64PointersEqual(left.LastEvaluatedSampleID, right.LastEvaluatedSampleID) &&
+		timePointersEqual(left.LastEvaluatedAt, right.LastEvaluatedAt) &&
+		floatPointersEqual(left.LastObservedValue, right.LastObservedValue)
+}
+
+func timePointersEqual(left, right *time.Time) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Equal(*right)
+}
+
+func int64PointersEqual(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
+}
+
+func floatPointersEqual(left, right *float64) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
+}
+
+func cloneInt64(value *int64) *int64 {
+	if value == nil {
+		return nil
+	}
+	copyOf := *value
+	return &copyOf
 }
 
 func supportedPersistentTransition(intent TransitionIntent) bool {
