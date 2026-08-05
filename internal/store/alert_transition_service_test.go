@@ -55,6 +55,12 @@ func TestPersistentAlertTransitions(t *testing.T) {
 				!result.Instance.LastEvaluatedAt.Equal(fixture.Request.Decision.EvaluatedAt) {
 				t.Fatalf("evaluation cursor = %+v", result.Instance)
 			}
+			if result.Instance.LastObservation == nil ||
+				result.Instance.LastObservation.Source != domain.AlertObservationMetricsSample ||
+				result.Instance.LastObservation.SourceID != fixture.Sample.ID ||
+				!result.Instance.LastObservation.SourceAt.Equal(fixture.Sample.Timestamp) {
+				t.Fatalf("observation watermark = %+v", result.Instance.LastObservation)
+			}
 			if result.Event.Type != test.eventType || result.Event.FromState == nil ||
 				*result.Event.FromState != test.from || result.Event.ToState != test.to ||
 				result.Event.RuleRevision != fixture.Rule.Revision ||
@@ -87,6 +93,10 @@ func TestAlertTransitionNoOpDoesNotChangeInstance(t *testing.T) {
 	fixture.Request.Decision.Lifecycle = alertcore.LifecycleTimestamps{}
 	fixture.Request.Decision.ExpectedInstanceRevision = prepared.Revision
 	fixture.Request.SampleID = nil
+	fixture.Request.Observation = nil
+	fixture.Request.Decision.ObservationStatus = alertcore.ObservationMissing
+	fixture.Request.Decision.ObservationIdentity = ""
+	fixture.Request.Decision.ObservationTimestamp = time.Time{}
 	fixture.Request.Decision.ObservedValue = nil
 	updatedAt := prepared.UpdatedAt
 
@@ -403,7 +413,7 @@ func TestEvaluatorCheckpointThenRecoveryTransition(t *testing.T) {
 	now := fixture.Request.Decision.EvaluatedAt
 	recovering := 70.0
 	observation := alertcore.Observation{
-		Status: alertcore.ObservationValid, Identity: fmt.Sprintf("sample:%d", fixture.Sample.ID),
+		Status: alertcore.ObservationValid, Identity: fmt.Sprintf("metrics_sample:%d", fixture.Sample.ID),
 		ObservedAt: fixture.Sample.Timestamp, ExpiresAt: now.Add(10 * time.Minute), Value: &recovering,
 	}
 
@@ -413,7 +423,8 @@ func TestEvaluatorCheckpointThenRecoveryTransition(t *testing.T) {
 	}
 	checkpoint, err := service.Apply(context.Background(), alertcore.TransitionRequest{
 		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID, SampleID: &fixture.Sample.ID,
-		Decision: decision,
+		Observation: &alertcore.ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: fixture.Sample.ID, SourceTimestamp: fixture.Sample.Timestamp},
+		Decision:    decision,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +441,8 @@ func TestEvaluatorCheckpointThenRecoveryTransition(t *testing.T) {
 	}
 	resolved, err := service.Apply(context.Background(), alertcore.TransitionRequest{
 		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID, SampleID: &fixture.Sample.ID,
-		Decision: decision,
+		Observation: &alertcore.ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: fixture.Sample.ID, SourceTimestamp: fixture.Sample.Timestamp},
+		Decision:    decision,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -496,7 +508,8 @@ func TestUnknownObservationLifecycleCheckpointsSurviveReload(t *testing.T) {
 		}
 		reloaded, err := fixture.Repository.GetAlertInstance(context.Background(), fixture.Instance.ID)
 		if err != nil || cleared.Status != alertcore.TransitionCheckpointApplied ||
-			reloaded.RecoveryStartedAt != nil {
+			reloaded.RecoveryStartedAt != nil || reloaded.LastObservation == nil ||
+			reloaded.LastObservation.SourceID != fixture.Sample.ID {
 			t.Fatalf("cleared recovery instance = %+v, result=%+v, err=%v", reloaded, cleared, err)
 		}
 	})
@@ -765,11 +778,12 @@ func newPersistentTransitionFixture(
 	}
 	request := alertcore.TransitionRequest{
 		RuleID: rule.ID, InstanceID: instance.ID, SampleID: &sample.ID,
+		Observation: &alertcore.ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: sample.ID, SourceTimestamp: sample.Timestamp},
 		Decision: alertcore.EvaluationDecision{
 			NextState: to, Reason: reason, ExpectedRuleRevision: rule.Revision,
 			ExpectedInstanceRevision: instance.Revision, EvaluatedAt: now,
 			ObservationStatus:    alertcore.ObservationValid,
-			ObservationIdentity:  fmt.Sprintf("sample:%d", sample.ID),
+			ObservationIdentity:  fmt.Sprintf("metrics_sample:%d", sample.ID),
 			ObservationTimestamp: sample.Timestamp, ObservedValue: &observed,
 			Lifecycle: lifecycle,
 			Transition: &alertcore.TransitionIntent{
@@ -789,11 +803,19 @@ func assertTransitionUnchanged(t *testing.T, fixture persistentTransitionFixture
 		t.Fatal(err)
 	}
 	if loaded.State != fixture.Instance.State || loaded.Revision != fixture.Instance.Revision ||
+		!testWatermarksEqual(loaded.LastObservation, fixture.Instance.LastObservation) ||
 		countTransitionEvents(t, fixture.Repository) != 0 {
 		t.Fatalf("failed transition changed database: instance=%+v events=%d",
 			loaded, countTransitionEvents(t, fixture.Repository))
 	}
 	assertAlertTestDatabaseHealthy(t, fixture.Repository)
+}
+
+func testWatermarksEqual(left, right *domain.AlertObservationWatermark) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Source == right.Source && left.SourceID == right.SourceID && left.SourceAt.Equal(right.SourceAt)
 }
 
 func countTransitionEvents(t *testing.T, repository *Store) int {
@@ -825,15 +847,22 @@ func checkpointRequest(
 	}
 	if sampleID != nil {
 		decision.ObservationStatus = alertcore.ObservationValid
-		decision.ObservationIdentity = fmt.Sprintf("sample:%d", *sampleID)
+		decision.ObservationIdentity = fmt.Sprintf("metrics_sample:%d", *sampleID)
 		decision.ObservationTimestamp = fixture.Sample.Timestamp
 	} else {
 		decision.ObservationStatus = alertcore.ObservationMissing
 	}
-	return alertcore.TransitionRequest{
+	request := alertcore.TransitionRequest{
 		RuleID: fixture.Rule.ID, InstanceID: fixture.Instance.ID,
 		SampleID: sampleID, Decision: decision,
 	}
+	if sampleID != nil {
+		request.Observation = &alertcore.ObservationReference{
+			Source: domain.AlertObservationMetricsSample, SourceID: *sampleID,
+			SourceTimestamp: fixture.Sample.Timestamp,
+		}
+	}
+	return request
 }
 
 func assertCheckpointResult(t *testing.T, repository *Store, result alertcore.TransitionResult, revision int64) {

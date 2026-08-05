@@ -50,6 +50,19 @@ const (
 
 type AlertEventType string
 
+type AlertObservationSource string
+
+const (
+	AlertObservationMetricsSample     AlertObservationSource = "metrics_sample"
+	AlertObservationMonitoringHistory AlertObservationSource = "monitoring_history"
+)
+
+type AlertObservationWatermark struct {
+	Source   AlertObservationSource
+	SourceID int64
+	SourceAt time.Time
+}
+
 const (
 	AlertEventPendingStarted AlertEventType = "PENDING_STARTED"
 	AlertEventPendingCleared AlertEventType = "PENDING_CLEARED"
@@ -76,20 +89,21 @@ type AlertRule struct {
 }
 
 type AlertInstance struct {
-	ID                    int64      `json:"id"`
-	RuleID                int64      `json:"ruleId"`
-	ServerID              int64      `json:"serverId"`
-	State                 AlertState `json:"state"`
-	FirstBreachAt         *time.Time `json:"firstBreachAt,omitempty"`
-	FiringAt              *time.Time `json:"firingAt,omitempty"`
-	RecoveryStartedAt     *time.Time `json:"recoveryStartedAt,omitempty"`
-	ResolvedAt            *time.Time `json:"resolvedAt,omitempty"`
-	LastEvaluatedSampleID *int64     `json:"lastEvaluatedSampleId,omitempty"`
-	LastEvaluatedAt       *time.Time `json:"lastEvaluatedAt,omitempty"`
-	LastObservedValue     *float64   `json:"lastObservedValue,omitempty"`
-	CreatedAt             time.Time  `json:"createdAt"`
-	UpdatedAt             time.Time  `json:"updatedAt"`
-	Revision              int64      `json:"revision"`
+	ID                    int64                      `json:"id"`
+	RuleID                int64                      `json:"ruleId"`
+	ServerID              int64                      `json:"serverId"`
+	State                 AlertState                 `json:"state"`
+	FirstBreachAt         *time.Time                 `json:"firstBreachAt,omitempty"`
+	FiringAt              *time.Time                 `json:"firingAt,omitempty"`
+	RecoveryStartedAt     *time.Time                 `json:"recoveryStartedAt,omitempty"`
+	ResolvedAt            *time.Time                 `json:"resolvedAt,omitempty"`
+	LastEvaluatedSampleID *int64                     `json:"lastEvaluatedSampleId,omitempty"`
+	LastEvaluatedAt       *time.Time                 `json:"lastEvaluatedAt,omitempty"`
+	LastObservedValue     *float64                   `json:"lastObservedValue,omitempty"`
+	LastObservation       *AlertObservationWatermark `json:"-"`
+	CreatedAt             time.Time                  `json:"createdAt"`
+	UpdatedAt             time.Time                  `json:"updatedAt"`
+	Revision              int64                      `json:"revision"`
 }
 
 type AlertEvent struct {
@@ -289,6 +303,18 @@ func ValidateAlertInstance(instance AlertInstance) error {
 	if instance.LastObservedValue != nil && (math.IsNaN(*instance.LastObservedValue) || math.IsInf(*instance.LastObservedValue, 0)) {
 		return errors.New("alert instance last_observed_value must be finite")
 	}
+	if instance.LastObservation != nil {
+		watermark := instance.LastObservation
+		if watermark.Source != AlertObservationMetricsSample && watermark.Source != AlertObservationMonitoringHistory {
+			return fmt.Errorf("alert instance observation watermark source %q is invalid", watermark.Source)
+		}
+		if watermark.SourceID < 1 {
+			return errors.New("alert instance observation watermark source_id must be positive")
+		}
+		if watermark.SourceAt.IsZero() {
+			return errors.New("alert instance observation watermark source_at is required")
+		}
+	}
 	if instance.FirstBreachAt != nil && instance.FiringAt != nil && instance.FiringAt.Before(*instance.FirstBreachAt) {
 		return errors.New("alert instance firing_at cannot precede first_breach_at")
 	}
@@ -296,6 +322,16 @@ func ValidateAlertInstance(instance AlertInstance) error {
 		return errors.New("alert instance resolved_at cannot precede firing_at")
 	}
 	return nil
+}
+
+func ExpectedAlertObservationSource(metric AlertMetric) (AlertObservationSource, bool) {
+	if IsNumericAlertMetric(metric) || metric == AlertMetricNoMonitoringData {
+		return AlertObservationMetricsSample, true
+	}
+	if metric == AlertMetricServerOffline {
+		return AlertObservationMonitoringHistory, true
+	}
+	return "", false
 }
 
 func ValidateAlertEvent(event AlertEvent) error {

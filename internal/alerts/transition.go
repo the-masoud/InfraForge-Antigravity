@@ -27,10 +27,37 @@ const (
 )
 
 type TransitionRequest struct {
-	RuleID     int64
-	InstanceID int64
-	SampleID   *int64
-	Decision   EvaluationDecision
+	RuleID      int64
+	InstanceID  int64
+	SampleID    *int64
+	Observation *ObservationReference
+	Decision    EvaluationDecision
+}
+
+type ObservationReference struct {
+	Source          domain.AlertObservationSource
+	SourceID        int64
+	SourceTimestamp time.Time
+}
+
+func CanonicalObservationIdentity(reference ObservationReference) (string, error) {
+	if err := ValidateObservationReference(reference); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s:%d", reference.Source, reference.SourceID), nil
+}
+
+func ValidateObservationReference(reference ObservationReference) error {
+	if reference.Source != domain.AlertObservationMetricsSample && reference.Source != domain.AlertObservationMonitoringHistory {
+		return fmt.Errorf("alert observation source %q is unsupported", reference.Source)
+	}
+	if reference.SourceID < 1 {
+		return errors.New("alert observation source_id must be positive")
+	}
+	if reference.SourceTimestamp.IsZero() {
+		return errors.New("alert observation source timestamp is required")
+	}
+	return nil
 }
 
 type TransitionResult struct {
@@ -81,6 +108,21 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 	if decision.ObservedValue != nil && (math.IsNaN(*decision.ObservedValue) || math.IsInf(*decision.ObservedValue, 0)) {
 		return errors.New("alert transition observed value must be finite")
 	}
+	if request.Observation != nil {
+		identity, err := CanonicalObservationIdentity(*request.Observation)
+		if err != nil {
+			return err
+		}
+		if decision.ObservationIdentity != identity {
+			return errors.New("alert decision observation identity does not match its typed reference")
+		}
+		if !decision.ObservationTimestamp.Equal(request.Observation.SourceTimestamp) {
+			return errors.New("alert decision observation timestamp does not match its typed reference")
+		}
+		if decision.ObservationStatus != ObservationValid {
+			return errors.New("missing or invalid alert decision cannot have a source reference")
+		}
+	}
 	switch decision.ObservationStatus {
 	case ObservationValid:
 		if decision.ObservationIdentity == "" || decision.ObservationTimestamp.IsZero() {
@@ -89,9 +131,15 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 		if decision.ObservationTimestamp.After(decision.EvaluatedAt) {
 			return errors.New("alert decision observation cannot follow evaluation time")
 		}
+		if request.Observation == nil {
+			return errors.New("valid alert decision requires a typed observation reference")
+		}
 	case ObservationMissing, ObservationInvalid:
 		if decision.ObservedValue != nil {
 			return errors.New("missing or invalid alert decision cannot contain an observed value")
+		}
+		if request.SampleID != nil {
+			return errors.New("missing or invalid alert decision cannot have a metrics sample cursor")
 		}
 	default:
 		return fmt.Errorf("alert transition observation status %q is invalid", decision.ObservationStatus)
@@ -136,6 +184,14 @@ func ClassifyTransitionDecision(
 	desired.LastEvaluatedSampleID = cloneInt64(request.SampleID)
 	desired.LastEvaluatedAt = timePointer(request.Decision.EvaluatedAt)
 	desired.LastObservedValue = cloneFloat(request.Decision.ObservedValue)
+	if request.Observation != nil {
+		desired.LastObservation = &domain.AlertObservationWatermark{
+			Source: request.Observation.Source, SourceID: request.Observation.SourceID,
+			SourceAt: request.Observation.SourceTimestamp,
+		}
+	} else {
+		desired.LastObservation = cloneObservationWatermark(current.LastObservation)
+	}
 	if err := domain.ValidateAlertInstance(desired); err != nil {
 		return "", domain.AlertInstance{}, fmt.Errorf("validate desired alert instance: %w", err)
 	}
@@ -168,7 +224,23 @@ func alertInstanceDecisionFieldsEqual(left, right domain.AlertInstance) bool {
 		timePointersEqual(left.ResolvedAt, right.ResolvedAt) &&
 		int64PointersEqual(left.LastEvaluatedSampleID, right.LastEvaluatedSampleID) &&
 		timePointersEqual(left.LastEvaluatedAt, right.LastEvaluatedAt) &&
-		floatPointersEqual(left.LastObservedValue, right.LastObservedValue)
+		floatPointersEqual(left.LastObservedValue, right.LastObservedValue) &&
+		observationWatermarksEqual(left.LastObservation, right.LastObservation)
+}
+
+func observationWatermarksEqual(left, right *domain.AlertObservationWatermark) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Source == right.Source && left.SourceID == right.SourceID && left.SourceAt.Equal(right.SourceAt)
+}
+
+func cloneObservationWatermark(value *domain.AlertObservationWatermark) *domain.AlertObservationWatermark {
+	if value == nil {
+		return nil
+	}
+	copyOf := *value
+	return &copyOf
 }
 
 func timePointersEqual(left, right *time.Time) bool {

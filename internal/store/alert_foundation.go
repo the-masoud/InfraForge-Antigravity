@@ -181,7 +181,8 @@ func scanAlertRuleDefinition(row scanner) (domain.AlertRule, error) {
 
 const alertInstanceColumns = `id, rule_id, server_id, state, first_breach_at, firing_at,
 	recovery_started_at, resolved_at, last_evaluated_sample_id, last_evaluated_at,
-	last_observed_value, created_at, updated_at, revision`
+	last_observed_value, created_at, updated_at, revision, last_observation_source,
+	last_observation_source_id, last_observation_source_at`
 
 func (s *Store) CreateAlertInstance(ctx context.Context, instance domain.AlertInstance) (domain.AlertInstance, error) {
 	if instance.State == "" {
@@ -196,7 +197,8 @@ func (s *Store) CreateAlertInstance(ctx context.Context, instance domain.AlertIn
 	}
 	defer tx.Rollback()
 	var ruleServerID int64
-	if err := tx.QueryRowContext(ctx, `SELECT server_id FROM alert_rule_definitions WHERE id=?`, instance.RuleID).Scan(&ruleServerID); errors.Is(err, sql.ErrNoRows) {
+	var ruleMetric domain.AlertMetric
+	if err := tx.QueryRowContext(ctx, `SELECT server_id, metric FROM alert_rule_definitions WHERE id=?`, instance.RuleID).Scan(&ruleServerID, &ruleMetric); errors.Is(err, sql.ErrNoRows) {
 		return domain.AlertInstance{}, ErrAlertRuleNotFound
 	} else if err != nil {
 		return domain.AlertInstance{}, fmt.Errorf("validate alert instance rule: %w", err)
@@ -214,17 +216,29 @@ func (s *Store) CreateAlertInstance(ctx context.Context, instance domain.AlertIn
 			return domain.AlertInstance{}, errors.New("alert instance sample belongs to another server")
 		}
 	}
+	if instance.LastObservation != nil {
+		expectedSource, ok := domain.ExpectedAlertObservationSource(ruleMetric)
+		if !ok || instance.LastObservation.Source != expectedSource {
+			return domain.AlertInstance{}, errors.New("alert instance observation source does not match its rule metric")
+		}
+		if err := validateAlertObservationWatermark(ctx, tx, instance.ServerID, *instance.LastObservation); err != nil {
+			return domain.AlertInstance{}, err
+		}
+	}
 	now := formatTime(time.Now().UTC())
 	result, err := tx.ExecContext(ctx, `
 		INSERT INTO alert_instances(
 			rule_id, server_id, state, first_breach_at, firing_at, recovery_started_at,
 			resolved_at, last_evaluated_sample_id, last_evaluated_at, last_observed_value,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created_at, updated_at, last_observation_source, last_observation_source_id,
+			last_observation_source_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		instance.RuleID, instance.ServerID, instance.State, nullableTime(instance.FirstBreachAt),
 		nullableTime(instance.FiringAt), nullableTime(instance.RecoveryStartedAt),
 		nullableTime(instance.ResolvedAt), instance.LastEvaluatedSampleID,
-		nullableTime(instance.LastEvaluatedAt), instance.LastObservedValue, now, now)
+		nullableTime(instance.LastEvaluatedAt), instance.LastObservedValue, now, now,
+		observationSourceValue(instance.LastObservation), observationSourceID(instance.LastObservation),
+		observationSourceTime(instance.LastObservation))
 	if err != nil {
 		return domain.AlertInstance{}, fmt.Errorf("create alert instance: %w", err)
 	}
@@ -332,9 +346,11 @@ func scanAlertInstance(row scanner) (domain.AlertInstance, error) {
 	var sampleID sql.NullInt64
 	var observed sql.NullFloat64
 	var created, updated string
+	var observationSource, observationAt sql.NullString
+	var observationID sql.NullInt64
 	if err := row.Scan(&instance.ID, &instance.RuleID, &instance.ServerID, &instance.State,
 		&firstBreach, &firing, &recovery, &resolved, &sampleID, &evaluated, &observed,
-		&created, &updated, &instance.Revision); err != nil {
+		&created, &updated, &instance.Revision, &observationSource, &observationID, &observationAt); err != nil {
 		return domain.AlertInstance{}, err
 	}
 	instance.FirstBreachAt = parsedTimePointer(firstBreach)
@@ -348,9 +364,79 @@ func scanAlertInstance(row scanner) (domain.AlertInstance, error) {
 	if observed.Valid {
 		instance.LastObservedValue = &observed.Float64
 	}
+	if observationSource.Valid || observationID.Valid || observationAt.Valid {
+		if !observationSource.Valid || !observationID.Valid || !observationAt.Valid {
+			return domain.AlertInstance{}, errors.New("alert instance has a partial observation watermark")
+		}
+		instance.LastObservation = &domain.AlertObservationWatermark{
+			Source:   domain.AlertObservationSource(observationSource.String),
+			SourceID: observationID.Int64, SourceAt: parseTime(observationAt.String),
+		}
+	}
 	instance.CreatedAt = parseTime(created)
 	instance.UpdatedAt = parseTime(updated)
 	return instance, nil
+}
+
+type observationQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func validateAlertObservationWatermark(ctx context.Context, query observationQueryer, serverID int64, watermark domain.AlertObservationWatermark) error {
+	var sourceServerID int64
+	var sourceTimestamp string
+	switch watermark.Source {
+	case domain.AlertObservationMetricsSample:
+		err := query.QueryRowContext(ctx, `SELECT server_id, timestamp FROM metrics_samples WHERE id=?`, watermark.SourceID).
+			Scan(&sourceServerID, &sourceTimestamp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("alert observation metrics sample does not exist")
+		}
+		if err != nil {
+			return fmt.Errorf("validate alert observation metrics sample: %w", err)
+		}
+	case domain.AlertObservationMonitoringHistory:
+		var state string
+		err := query.QueryRowContext(ctx, `SELECT server_id, checked_at, state FROM monitoring_history WHERE id=?`, watermark.SourceID).
+			Scan(&sourceServerID, &sourceTimestamp, &state)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("alert observation monitoring point does not exist")
+		}
+		if err != nil {
+			return fmt.Errorf("validate alert observation monitoring point: %w", err)
+		}
+		if state != "online" && state != "offline" {
+			return errors.New("alert observation monitoring state is unsupported")
+		}
+	default:
+		return fmt.Errorf("alert observation source %q is unsupported", watermark.Source)
+	}
+	if sourceServerID != serverID {
+		return errors.New("alert observation source belongs to another server")
+	}
+	if !parseTime(sourceTimestamp).Equal(watermark.SourceAt) {
+		return errors.New("alert observation source timestamp does not match persisted source")
+	}
+	return nil
+}
+
+func observationSourceValue(watermark *domain.AlertObservationWatermark) any {
+	if watermark == nil {
+		return nil
+	}
+	return watermark.Source
+}
+func observationSourceID(watermark *domain.AlertObservationWatermark) any {
+	if watermark == nil {
+		return nil
+	}
+	return watermark.SourceID
+}
+func observationSourceTime(watermark *domain.AlertObservationWatermark) any {
+	if watermark == nil {
+		return nil
+	}
+	return formatTime(watermark.SourceAt)
 }
 
 const alertEventColumns = `id, event_key, instance_id, rule_id, server_id, event_type,

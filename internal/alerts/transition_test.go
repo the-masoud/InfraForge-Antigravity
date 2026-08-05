@@ -26,10 +26,11 @@ func TestTransitionServiceValidatesAndDelegates(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	request := TransitionRequest{
 		RuleID: 1, InstanceID: 2,
+		Observation: &ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: 5, SourceTimestamp: now.Add(-time.Second)},
 		Decision: EvaluationDecision{
 			NextState: domain.AlertStatePending, ExpectedRuleRevision: 3,
 			ExpectedInstanceRevision: 4, EvaluatedAt: now,
-			ObservationStatus: ObservationValid, ObservationIdentity: "sample:5",
+			ObservationStatus: ObservationValid, ObservationIdentity: "metrics_sample:5",
 			ObservationTimestamp: now.Add(-time.Second),
 			Transition: &TransitionIntent{
 				Type: domain.AlertEventPendingStarted, FromState: domain.AlertStateOK,
@@ -88,14 +89,17 @@ func TestClassifyTransitionDecision(t *testing.T) {
 	base := domain.AlertInstance{
 		ID: 2, RuleID: 1, ServerID: 3, State: domain.AlertStateOK,
 		LastEvaluatedSampleID: &sampleID, LastEvaluatedAt: timePointer(now),
-		LastObservedValue: &observed, Revision: 4,
+		LastObservedValue: &observed,
+		LastObservation:   &domain.AlertObservationWatermark{Source: domain.AlertObservationMetricsSample, SourceID: sampleID, SourceAt: now},
+		Revision:          4,
 	}
 	request := TransitionRequest{
 		RuleID: 1, InstanceID: 2, SampleID: &sampleID,
+		Observation: &ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: sampleID, SourceTimestamp: now},
 		Decision: EvaluationDecision{
 			NextState: domain.AlertStateOK, ExpectedRuleRevision: 3,
 			ExpectedInstanceRevision: 4, EvaluatedAt: now,
-			ObservationStatus: ObservationValid, ObservationIdentity: "sample:9",
+			ObservationStatus: ObservationValid, ObservationIdentity: "metrics_sample:9",
 			ObservationTimestamp: now, ObservedValue: &observed,
 		},
 	}
@@ -129,8 +133,8 @@ func TestClassifyTransitionDecision(t *testing.T) {
 		transitionRequest := request
 		transitionRequest.Decision.NextState = domain.AlertStatePending
 		transitionRequest.Decision.ObservationStatus = ObservationValid
-		transitionRequest.Decision.ObservationIdentity = "sample:9"
-		transitionRequest.Decision.ObservationTimestamp = now.Add(-time.Second)
+		transitionRequest.Decision.ObservationIdentity = "metrics_sample:9"
+		transitionRequest.Decision.ObservationTimestamp = now
 		transitionRequest.Decision.Lifecycle.FirstBreachAt = timePointer(now)
 		transitionRequest.Decision.Transition = &TransitionIntent{
 			Type:      domain.AlertEventPendingStarted,
@@ -155,8 +159,8 @@ func TestClassifyTransitionDecision(t *testing.T) {
 	t.Run("event with unchanged state", func(t *testing.T) {
 		invalid := request
 		invalid.Decision.ObservationStatus = ObservationValid
-		invalid.Decision.ObservationIdentity = "sample:9"
-		invalid.Decision.ObservationTimestamp = now.Add(-time.Second)
+		invalid.Decision.ObservationIdentity = "metrics_sample:9"
+		invalid.Decision.ObservationTimestamp = now
 		invalid.Decision.Transition = &TransitionIntent{
 			Type:      domain.AlertEventPendingStarted,
 			FromState: domain.AlertStateOK,
@@ -175,8 +179,8 @@ func TestClassifyTransitionDecision(t *testing.T) {
 	t.Run("intent state mismatch", func(t *testing.T) {
 		invalid := request
 		invalid.Decision.ObservationStatus = ObservationValid
-		invalid.Decision.ObservationIdentity = "sample:9"
-		invalid.Decision.ObservationTimestamp = now.Add(-time.Second)
+		invalid.Decision.ObservationIdentity = "metrics_sample:9"
+		invalid.Decision.ObservationTimestamp = now
 		invalid.Decision.NextState = domain.AlertStatePending
 		invalid.Decision.Lifecycle.FirstBreachAt = timePointer(now)
 		invalid.Decision.Transition = &TransitionIntent{
@@ -207,13 +211,55 @@ func TestClassifyTransitionDecision(t *testing.T) {
 }
 
 func validTransitionRequest(now time.Time, intent TransitionIntent) TransitionRequest {
+	sampleID := int64(1)
 	return TransitionRequest{
-		RuleID: 1, InstanceID: 2,
+		RuleID: 1, InstanceID: 2, SampleID: &sampleID,
+		Observation: &ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: 1, SourceTimestamp: now.Add(-time.Second)},
 		Decision: EvaluationDecision{
 			NextState: intent.ToState, ExpectedRuleRevision: 1, ExpectedInstanceRevision: 1,
 			EvaluatedAt: now, ObservationStatus: ObservationValid,
-			ObservationIdentity: "sample:1", ObservationTimestamp: now.Add(-time.Second),
+			ObservationIdentity: "metrics_sample:1", ObservationTimestamp: now.Add(-time.Second),
 			Transition: &intent,
 		},
+	}
+}
+
+func TestTypedObservationReference(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name      string
+		reference ObservationReference
+		identity  string
+	}{
+		{"metrics", ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: 12, SourceTimestamp: now}, "metrics_sample:12"},
+		{"monitoring", ObservationReference{Source: domain.AlertObservationMonitoringHistory, SourceID: 34, SourceTimestamp: now}, "monitoring_history:34"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			identity, err := CanonicalObservationIdentity(test.reference)
+			if err != nil || identity != test.identity {
+				t.Fatalf("identity=%q err=%v", identity, err)
+			}
+		})
+	}
+	for _, invalid := range []ObservationReference{
+		{Source: "free-form", SourceID: 1, SourceTimestamp: now},
+		{Source: domain.AlertObservationMetricsSample, SourceTimestamp: now},
+		{Source: domain.AlertObservationMetricsSample, SourceID: 1},
+	} {
+		if _, err := CanonicalObservationIdentity(invalid); err == nil {
+			t.Fatalf("invalid reference accepted: %+v", invalid)
+		}
+	}
+
+	intent := TransitionIntent{Type: domain.AlertEventPendingStarted, FromState: domain.AlertStateOK, ToState: domain.AlertStatePending}
+	request := validTransitionRequest(now, intent)
+	request.Decision.ObservationIdentity = "metrics_sample:999"
+	if err := ValidateTransitionRequest(request); err == nil {
+		t.Fatal("identity mismatch accepted")
+	}
+	request = validTransitionRequest(now, intent)
+	request.Decision.ObservationTimestamp = now
+	if err := ValidateTransitionRequest(request); err == nil {
+		t.Fatal("timestamp mismatch accepted")
 	}
 }

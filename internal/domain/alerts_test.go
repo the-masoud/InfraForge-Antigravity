@@ -302,3 +302,30 @@ func TestAlertInstancePersistenceInvariants(t *testing.T) {
 		})
 	}
 }
+
+func TestAlertInstanceObservationWatermark(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	base := AlertInstance{RuleID: 1, ServerID: 1, State: AlertStateOK}
+	tests := []struct {
+		name      string
+		watermark *AlertObservationWatermark
+		valid     bool
+	}{
+		{"legacy empty", nil, true},
+		{"metrics", &AlertObservationWatermark{Source: AlertObservationMetricsSample, SourceID: 1, SourceAt: now}, true},
+		{"monitoring", &AlertObservationWatermark{Source: AlertObservationMonitoringHistory, SourceID: 2, SourceAt: now}, true},
+		{"unsupported", &AlertObservationWatermark{Source: "other", SourceID: 1, SourceAt: now}, false},
+		{"invalid id", &AlertObservationWatermark{Source: AlertObservationMetricsSample, SourceID: 0, SourceAt: now}, false},
+		{"zero timestamp", &AlertObservationWatermark{Source: AlertObservationMetricsSample, SourceID: 1}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			instance := base
+			instance.LastObservation = test.watermark
+			err := ValidateAlertInstance(instance)
+			if (err == nil) != test.valid {
+				t.Fatalf("ValidateAlertInstance() error = %v", err)
+			}
+		})
+	}
+}

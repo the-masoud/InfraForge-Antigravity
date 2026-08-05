@@ -15,6 +15,8 @@ import (
 
 var _ alertcore.TransitionRepository = (*Store)(nil)
 
+var ErrObservationOutOfOrder = errors.New("alert observation is older than the accepted watermark")
+
 func (s *Store) ApplyAlertTransition(
 	ctx context.Context,
 	request alertcore.TransitionRequest,
@@ -54,6 +56,32 @@ func (s *Store) ApplyAlertTransition(
 	if instance.Revision != request.Decision.ExpectedInstanceRevision {
 		return alertcore.TransitionResult{}, ErrConflict
 	}
+	expectedSource, ok := domain.ExpectedAlertObservationSource(rule.Metric)
+	if !ok {
+		return alertcore.TransitionResult{}, errors.New("alert rule has no supported observation source")
+	}
+	if request.Observation != nil {
+		reference := request.Observation
+		if reference.Source != expectedSource {
+			return alertcore.TransitionResult{}, errors.New("alert observation source does not match the rule metric")
+		}
+		if reference.Source == domain.AlertObservationMetricsSample {
+			if request.SampleID == nil || *request.SampleID != reference.SourceID {
+				return alertcore.TransitionResult{}, errors.New("alert metrics observation does not match its sample cursor")
+			}
+		} else if request.SampleID != nil {
+			return alertcore.TransitionResult{}, errors.New("monitoring observation cannot use a metrics sample cursor")
+		}
+		candidate := domain.AlertObservationWatermark{
+			Source: reference.Source, SourceID: reference.SourceID, SourceAt: reference.SourceTimestamp,
+		}
+		if err := validateAlertObservationWatermark(ctx, tx, instance.ServerID, candidate); err != nil {
+			return alertcore.TransitionResult{}, err
+		}
+		if observationWatermarkOlder(instance.LastObservation, &candidate, expectedSource) {
+			return alertcore.TransitionResult{}, ErrObservationOutOfOrder
+		}
+	}
 
 	classification, desired, err := alertcore.ClassifyTransitionDecision(instance, request)
 	if err != nil {
@@ -68,27 +96,18 @@ func (s *Store) ApplyAlertTransition(
 	if !rule.Enabled {
 		return alertcore.TransitionResult{}, ErrConflict
 	}
-	if request.SampleID != nil {
-		var sampleServerID int64
-		if err := tx.QueryRowContext(ctx, `SELECT server_id FROM metrics_samples WHERE id=?`,
-			*request.SampleID).Scan(&sampleServerID); errors.Is(err, sql.ErrNoRows) {
-			return alertcore.TransitionResult{}, errors.New("alert transition sample does not exist")
-		} else if err != nil {
-			return alertcore.TransitionResult{}, fmt.Errorf("validate alert transition sample: %w", err)
-		} else if sampleServerID != instance.ServerID {
-			return alertcore.TransitionResult{}, errors.New("alert transition sample belongs to another server")
-		}
-	}
-
 	result, err := tx.ExecContext(ctx, `
 		UPDATE alert_instances SET state=?, first_breach_at=?, firing_at=?, recovery_started_at=?,
 			resolved_at=?, last_evaluated_sample_id=?, last_evaluated_at=?, last_observed_value=?,
+			last_observation_source=?, last_observation_source_id=?, last_observation_source_at=?,
 			updated_at=?, revision=revision+1
 		WHERE id=? AND revision=? AND state=?`,
 		desired.State, nullableTime(desired.FirstBreachAt), nullableTime(desired.FiringAt),
 		nullableTime(desired.RecoveryStartedAt), nullableTime(desired.ResolvedAt),
 		desired.LastEvaluatedSampleID, nullableTime(desired.LastEvaluatedAt),
-		desired.LastObservedValue, formatTime(time.Now().UTC()), desired.ID,
+		desired.LastObservedValue, observationSourceValue(desired.LastObservation),
+		observationSourceID(desired.LastObservation), observationSourceTime(desired.LastObservation),
+		formatTime(time.Now().UTC()), desired.ID,
 		request.Decision.ExpectedInstanceRevision, instance.State)
 	if err != nil {
 		if isSQLiteContention(err) {
@@ -136,6 +155,16 @@ func (s *Store) ApplyAlertTransition(
 	return alertcore.TransitionResult{
 		Status: alertcore.TransitionApplied, Instance: updated, Event: &createdEvent,
 	}, nil
+}
+
+func observationWatermarkOlder(current, candidate *domain.AlertObservationWatermark, expected domain.AlertObservationSource) bool {
+	if current == nil || candidate == nil || current.Source != expected || candidate.Source != expected {
+		return false
+	}
+	if candidate.SourceAt.Before(current.SourceAt) {
+		return true
+	}
+	return candidate.SourceAt.Equal(current.SourceAt) && candidate.SourceID < current.SourceID
 }
 
 func transitionEventKey(request alertcore.TransitionRequest) string {
