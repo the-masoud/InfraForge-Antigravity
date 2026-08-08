@@ -16,8 +16,16 @@ func (contractProvider) Capabilities() []domain.DiscoveryCapability {
 	return []domain.DiscoveryCapability{domain.DiscoveryCapabilitySystemInformation}
 }
 
-func (contractProvider) Discover(context.Context, domain.DiscoveryRequest) (domain.DiscoveryResult, error) {
-	return domain.DiscoveryResult{}, nil
+func (contractProvider) Discover(context.Context, domain.DiscoveryRequest) (domain.RawDiscoveryResult, error) {
+	return domain.RawDiscoveryResult{}, nil
 }
 
 var _ Provider = contractProvider{}
+
+type contractNormalizer struct{}
+
+func (contractNormalizer) Normalize(context.Context, domain.DiscoveryRequest, domain.RawDiscoveryResult) (domain.DiscoveryResult, error) {
+	return domain.DiscoveryResult{}, nil
+}
+
+var _ Normalizer = contractNormalizer{}

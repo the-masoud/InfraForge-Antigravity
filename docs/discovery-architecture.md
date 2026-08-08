@@ -12,6 +12,12 @@ Discovery is separate from monitoring, which answers **“What is happening?”*
 Discovery Provider
         |
         v
+Bounded RawDiscoveryResult
+        |
+        v
+Normalizer
+        |
+        v
 Normalized DiscoveryResult
         |
         v
@@ -21,7 +27,7 @@ Authorization, validation, and audit boundary (future orchestration)
 ServerFact Repository
 ```
 
-A provider returns normalized fact candidates. It does not write the database. A future orchestration layer will verify server authorization, validate the result, record audit events, and persist accepted facts through the existing server-fact repository.
+A provider returns bounded source observations. A separate normalizer converts them into validated fact candidates. Neither writes the database. A future orchestration layer will verify server authorization, validate the result, record audit events, and persist accepted facts through the existing server-fact repository.
 
 ## Contracts
 
@@ -55,13 +61,15 @@ It deliberately contains no credentials, shell commands, transport configuration
 
 ### DiscoveryResult and DiscoveredFact
 
+`RawDiscoveryResult` contains bounded, source-specific observations for the normalization boundary. It is ephemeral and must never be persisted or exposed to AI consumers.
+
 `DiscoveryResult` identifies the server, source, collection time, and normalized facts. `DiscoveredFact` uses the same value-type rules as `ServerFact` but has no database identity, creation timestamp, monitoring fields, or history semantics.
 
 The result source becomes the future `ServerFact.Source`. Collection time becomes `ServerFact.CollectedAt`. The repository remains authoritative for stale-write prevention and current-fact persistence.
 
 ### Provider
 
-The `Provider` interface exposes its source and capabilities and accepts one context-aware `DiscoveryRequest`. Providers collect and normalize knowledge only. They must not persist facts, modify servers, emit telemetry, schedule themselves, or perform remediation.
+The `Provider` interface exposes its source and capabilities and accepts one context-aware `DiscoveryRequest`. Providers collect bounded observations only. The `Normalizer` interface validates and converts those observations into normalized fact candidates. Neither may persist facts, modify servers, emit telemetry, schedule itself, or perform remediation.
 
 No provider implementation exists in Phase 3A.2.
 
@@ -76,7 +84,8 @@ No provider implementation exists in Phase 3A.2.
 ### Discovery layer
 
 - Hosts future replaceable providers.
-- Converts source-specific information into normalized results.
+- Collects bounded source-specific observations.
+- Uses a separate normalizer contract to produce normalized results.
 - Does not know database schema or repository transactions.
 
 ### Store layer

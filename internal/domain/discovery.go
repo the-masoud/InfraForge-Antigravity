@@ -16,6 +16,10 @@ const (
 
 	MaxDiscoverySourceLength = 64
 	MaxDiscoveryCapabilities = 32
+	MaxDiscoveryObservations = 256
+	MaxDiscoveryPayloadBytes = 1024 * 1024
+	MaxDiscoveryResultBytes  = 4 * 1024 * 1024
+	MaxDiscoveredFacts       = 4096
 )
 
 type DiscoveryCapability string
@@ -34,6 +38,21 @@ type DiscoveryRequest struct {
 	Source       DiscoverySource
 	Capabilities []DiscoveryCapability
 	RequestedAt  time.Time
+}
+
+// RawDiscoveryObservation is source-specific, bounded provider output. It is
+// ephemeral input to a Normalizer and is never a ServerFact or AI context.
+type RawDiscoveryObservation struct {
+	Capability DiscoveryCapability
+	Format     string
+	Payload    []byte
+}
+
+type RawDiscoveryResult struct {
+	ServerID     int64
+	Source       DiscoverySource
+	CollectedAt  time.Time
+	Observations []RawDiscoveryObservation
 }
 
 // DiscoveredFact is normalized infrastructure knowledge produced by a provider.
@@ -80,6 +99,39 @@ func ValidateDiscoveryRequest(request DiscoveryRequest) error {
 	return nil
 }
 
+func ValidateRawDiscoveryResult(result RawDiscoveryResult) error {
+	if result.ServerID < 1 {
+		return errors.New("raw discovery result requires a valid server_id")
+	}
+	if err := validateDiscoveryIdentifier("source", string(result.Source), MaxDiscoverySourceLength); err != nil {
+		return err
+	}
+	if result.CollectedAt.IsZero() {
+		return errors.New("raw discovery collection time is required")
+	}
+	if len(result.Observations) > MaxDiscoveryObservations {
+		return fmt.Errorf("raw discovery result exceeds %d observations", MaxDiscoveryObservations)
+	}
+	totalBytes := 0
+	for index, observation := range result.Observations {
+		if err := validateDiscoveryIdentifier("capability", string(observation.Capability), MaxFactNameLength); err != nil {
+			return fmt.Errorf("validate raw discovery observation %d: %w", index, err)
+		}
+		if err := validateDiscoveryIdentifier("format", observation.Format, MaxDiscoverySourceLength); err != nil {
+			return fmt.Errorf("validate raw discovery observation %d: %w", index, err)
+		}
+		if len(observation.Payload) == 0 || len(observation.Payload) > MaxDiscoveryPayloadBytes {
+			return fmt.Errorf("raw discovery observation %d payload must contain 1 to %d bytes",
+				index, MaxDiscoveryPayloadBytes)
+		}
+		totalBytes += len(observation.Payload)
+		if totalBytes > MaxDiscoveryResultBytes {
+			return fmt.Errorf("raw discovery result exceeds %d total payload bytes", MaxDiscoveryResultBytes)
+		}
+	}
+	return nil
+}
+
 func ValidateDiscoveryResult(result DiscoveryResult) error {
 	if result.ServerID < 1 {
 		return errors.New("discovery result requires a valid server_id")
@@ -89,6 +141,9 @@ func ValidateDiscoveryResult(result DiscoveryResult) error {
 	}
 	if result.CollectedAt.IsZero() {
 		return errors.New("discovery collection time is required")
+	}
+	if len(result.Facts) > MaxDiscoveredFacts {
+		return fmt.Errorf("discovery result exceeds %d facts", MaxDiscoveredFacts)
 	}
 	for index, candidate := range result.Facts {
 		fact := ServerFact{

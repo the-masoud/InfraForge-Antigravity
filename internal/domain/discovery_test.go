@@ -66,3 +66,58 @@ func TestValidateDiscoveryResult(t *testing.T) {
 		t.Fatal("result without a collection time accepted")
 	}
 }
+
+func TestValidateRawDiscoveryResult(t *testing.T) {
+	now := time.Date(2026, 8, 8, 15, 0, 0, 0, time.UTC)
+	valid := RawDiscoveryResult{ServerID: 7, Source: DiscoverySourceCloudAPI, CollectedAt: now,
+		Observations: []RawDiscoveryObservation{{Capability: DiscoveryCapabilitySystemInformation,
+			Format: "application-json", Payload: []byte(`{"os":"linux"}`)}}}
+	if err := ValidateRawDiscoveryResult(valid); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*RawDiscoveryResult)
+	}{
+		{"server", func(r *RawDiscoveryResult) { r.ServerID = 0 }},
+		{"source", func(r *RawDiscoveryResult) { r.Source = "" }},
+		{"time", func(r *RawDiscoveryResult) { r.CollectedAt = time.Time{} }},
+		{"capability", func(r *RawDiscoveryResult) { r.Observations[0].Capability = "bad capability" }},
+		{"format", func(r *RawDiscoveryResult) { r.Observations[0].Format = "" }},
+		{"payload empty", func(r *RawDiscoveryResult) { r.Observations[0].Payload = nil }},
+		{"payload oversized", func(r *RawDiscoveryResult) {
+			r.Observations[0].Payload = make([]byte, MaxDiscoveryPayloadBytes+1)
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result := valid
+			result.Observations = append([]RawDiscoveryObservation(nil), valid.Observations...)
+			test.mutate(&result)
+			if err := ValidateRawDiscoveryResult(result); err == nil {
+				t.Fatalf("invalid raw result accepted: %+v", result)
+			}
+		})
+	}
+}
+
+func TestDiscoveryResultAggregateBounds(t *testing.T) {
+	now := time.Date(2026, 8, 8, 15, 0, 0, 0, time.UTC)
+	raw := RawDiscoveryResult{ServerID: 7, Source: DiscoverySourceCloudAPI, CollectedAt: now}
+	for range MaxDiscoveryResultBytes/MaxDiscoveryPayloadBytes + 1 {
+		raw.Observations = append(raw.Observations, RawDiscoveryObservation{
+			Capability: DiscoveryCapabilitySystemInformation, Format: "application-json",
+			Payload: make([]byte, MaxDiscoveryPayloadBytes),
+		})
+	}
+	if err := ValidateRawDiscoveryResult(raw); err == nil {
+		t.Fatal("aggregate raw discovery payload bound was not enforced")
+	}
+
+	result := DiscoveryResult{ServerID: 7, Source: DiscoverySourceCloudAPI, CollectedAt: now,
+		Facts: make([]DiscoveredFact, MaxDiscoveredFacts+1)}
+	if err := ValidateDiscoveryResult(result); err == nil {
+		t.Fatal("discovered fact collection bound was not enforced")
+	}
+}
