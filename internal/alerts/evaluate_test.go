@@ -148,6 +148,71 @@ func TestConditionMetrics(t *testing.T) {
 	}
 }
 
+func TestVerifiedDerivedAbsenceEvaluation(t *testing.T) {
+	evidence, err := NewDerivedAbsenceEvidence(20, evaluationTime, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation := Observation{Status: ObservationVerifiedAbsence, DerivedAbsence: &evidence}
+	decision := evaluateForTest(t, conditionRule(domain.AlertMetricNoMonitoringData),
+		alertInstance(domain.AlertStateOK), observation, evaluationTime)
+	if decision.NextState != domain.AlertStateFiring || decision.Reason != DecisionBreachFiring ||
+		decision.ObservationIdentity != evidence.Identity || !decision.ObservationTimestamp.IsZero() {
+		t.Fatalf("derived absence decision = %+v", decision)
+	}
+
+	for _, metric := range []domain.AlertMetric{domain.AlertMetricCPUUsagePercent, domain.AlertMetricServerOffline} {
+		rule := conditionRule(metric)
+		if metric == domain.AlertMetricCPUUsagePercent {
+			rule = numericRule(domain.AlertOperatorGreaterThan, 80)
+		}
+		if _, err := Evaluate(rule, alertInstance(domain.AlertStateOK), observation, evaluationTime); err == nil {
+			t.Fatalf("derived absence accepted for %s", metric)
+		}
+	}
+
+	unknown := evaluateForTest(t, conditionRule(domain.AlertMetricNoMonitoringData),
+		alertInstance(domain.AlertStateOK), Observation{Status: ObservationMissing}, evaluationTime)
+	if unknown.NextState != domain.AlertStateOK || unknown.Transition != nil || unknown.Reason != DecisionObservationMissing {
+		t.Fatalf("unverified absence decision = %+v", unknown)
+	}
+}
+
+func TestDerivedAbsenceEvidenceValidation(t *testing.T) {
+	evidence, err := NewDerivedAbsenceEvidence(20, evaluationTime, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIdentity := "derived_absence:no_monitoring_data:20:2026-08-03T11:55:00Z"
+	if evidence.Identity != wantIdentity {
+		t.Fatalf("identity = %q, want %q", evidence.Identity, wantIdentity)
+	}
+	for _, mutate := range []func(*DerivedAbsenceEvidence){
+		func(value *DerivedAbsenceEvidence) { value.Kind = "other" },
+		func(value *DerivedAbsenceEvidence) { value.ServerID = 0 },
+		func(value *DerivedAbsenceEvidence) { value.Cutoff = time.Time{} },
+		func(value *DerivedAbsenceEvidence) { value.Cutoff = value.EvaluatedAt.Add(time.Second) },
+		func(value *DerivedAbsenceEvidence) {
+			value.Cutoff = value.EvaluatedAt.Add(-MaxDerivedAbsenceFreshness - time.Second)
+		},
+		func(value *DerivedAbsenceEvidence) { value.Identity = "derived_absence:forged" },
+	} {
+		invalid := evidence
+		mutate(&invalid)
+		if err := ValidateDerivedAbsenceEvidence(invalid); err == nil {
+			t.Fatalf("invalid evidence accepted: %+v", invalid)
+		}
+	}
+	nonUTC := evaluationTime.In(time.FixedZone("test-offset", 3*60*60+30*60))
+	normalized, err := NewDerivedAbsenceEvidence(20, nonUTC, 5*time.Minute)
+	if err != nil || normalized.Identity != wantIdentity || normalized.EvaluatedAt.Location() != time.UTC {
+		t.Fatalf("UTC normalization = %+v err=%v", normalized, err)
+	}
+	if _, err := NewDerivedAbsenceEvidence(20, evaluationTime, 0); err == nil {
+		t.Fatal("zero derived-absence freshness accepted")
+	}
+}
+
 func TestZeroIsValidAndMissingAndInvalidAreUnknown(t *testing.T) {
 	rule := numericRule(domain.AlertOperatorEqual, 0)
 	zero := evaluateForTest(t, rule, alertInstance(domain.AlertStateOK), numericObservation(0), evaluationTime)

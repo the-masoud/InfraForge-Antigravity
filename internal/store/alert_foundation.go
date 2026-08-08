@@ -462,7 +462,12 @@ func (s *Store) AppendAlertEvent(ctx context.Context, event domain.AlertEvent) (
 	return created, nil
 }
 
-func appendAlertEventTx(ctx context.Context, tx *sql.Tx, event domain.AlertEvent) (domain.AlertEvent, error) {
+type alertEventTransaction interface {
+	observationQueryer
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func appendAlertEventTx(ctx context.Context, tx alertEventTransaction, event domain.AlertEvent) (domain.AlertEvent, error) {
 	if err := domain.ValidateAlertEvent(event); err != nil {
 		return domain.AlertEvent{}, err
 	}

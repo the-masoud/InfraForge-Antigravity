@@ -13,18 +13,75 @@ import (
 type ObservationStatus string
 
 const (
-	ObservationValid   ObservationStatus = "valid"
-	ObservationMissing ObservationStatus = "missing"
-	ObservationInvalid ObservationStatus = "invalid"
+	ObservationValid           ObservationStatus = "valid"
+	ObservationMissing         ObservationStatus = "missing"
+	ObservationInvalid         ObservationStatus = "invalid"
+	ObservationVerifiedAbsence ObservationStatus = "verified_absence"
 )
 
+type DerivedAbsenceKind string
+
+const (
+	DerivedAbsenceNoMonitoringData DerivedAbsenceKind = "no_monitoring_data"
+	MaxDerivedAbsenceFreshness                        = 30 * 24 * time.Hour
+)
+
+type DerivedAbsenceEvidence struct {
+	Kind        DerivedAbsenceKind
+	ServerID    int64
+	Cutoff      time.Time
+	EvaluatedAt time.Time
+	Identity    string
+}
+
+func NewDerivedAbsenceEvidence(serverID int64, evaluatedAt time.Time, freshness time.Duration) (DerivedAbsenceEvidence, error) {
+	evidence := DerivedAbsenceEvidence{
+		Kind: DerivedAbsenceNoMonitoringData, ServerID: serverID,
+		EvaluatedAt: evaluatedAt.UTC(), Cutoff: evaluatedAt.UTC().Add(-freshness),
+	}
+	evidence.Identity = CanonicalDerivedAbsenceIdentity(evidence.Kind, evidence.ServerID, evidence.Cutoff)
+	if err := ValidateDerivedAbsenceEvidence(evidence); err != nil {
+		return DerivedAbsenceEvidence{}, err
+	}
+	return evidence, nil
+}
+
+func CanonicalDerivedAbsenceIdentity(kind DerivedAbsenceKind, serverID int64, cutoff time.Time) string {
+	return fmt.Sprintf("derived_absence:%s:%d:%s", kind, serverID, cutoff.UTC().Format(time.RFC3339Nano))
+}
+
+func ValidateDerivedAbsenceEvidence(evidence DerivedAbsenceEvidence) error {
+	if evidence.Kind != DerivedAbsenceNoMonitoringData {
+		return fmt.Errorf("derived absence kind %q is unsupported", evidence.Kind)
+	}
+	if evidence.ServerID < 1 {
+		return errors.New("derived absence server_id must be positive")
+	}
+	if evidence.Cutoff.IsZero() || evidence.EvaluatedAt.IsZero() {
+		return errors.New("derived absence cutoff and evaluation time are required")
+	}
+	if evidence.Cutoff.After(evidence.EvaluatedAt) {
+		return errors.New("derived absence cutoff cannot follow evaluation time")
+	}
+	freshness := evidence.EvaluatedAt.Sub(evidence.Cutoff)
+	if freshness <= 0 || freshness > MaxDerivedAbsenceFreshness {
+		return fmt.Errorf("derived absence freshness must be positive and at most %s", MaxDerivedAbsenceFreshness)
+	}
+	canonical := CanonicalDerivedAbsenceIdentity(evidence.Kind, evidence.ServerID, evidence.Cutoff)
+	if evidence.Identity != canonical {
+		return errors.New("derived absence identity is not canonical")
+	}
+	return nil
+}
+
 type Observation struct {
-	Status     ObservationStatus
-	Identity   string
-	ObservedAt time.Time
-	ExpiresAt  time.Time
-	Value      *float64
-	Condition  *bool
+	Status         ObservationStatus
+	Identity       string
+	ObservedAt     time.Time
+	ExpiresAt      time.Time
+	Value          *float64
+	Condition      *bool
+	DerivedAbsence *DerivedAbsenceEvidence
 }
 
 type DecisionReason string
@@ -83,6 +140,10 @@ func Evaluate(
 		return EvaluationDecision{}, err
 	}
 
+	identity := observation.Identity
+	if observation.DerivedAbsence != nil {
+		identity = observation.DerivedAbsence.Identity
+	}
 	decision := EvaluationDecision{
 		NextState:                instance.State,
 		Reason:                   DecisionNoChange,
@@ -90,7 +151,7 @@ func Evaluate(
 		ExpectedInstanceRevision: instance.Revision,
 		EvaluatedAt:              evaluatedAt,
 		ObservationStatus:        observation.Status,
-		ObservationIdentity:      observation.Identity,
+		ObservationIdentity:      identity,
 		ObservationTimestamp:     observation.ObservedAt,
 		Lifecycle:                lifecycleFromInstance(instance),
 	}
@@ -109,13 +170,13 @@ func Evaluate(
 		pauseUnknownTimers(&decision, instance, evaluatedAt)
 		return decision, nil
 	}
-	if !evaluatedAt.Before(observation.ExpiresAt) {
+	if observation.Status == ObservationValid && !evaluatedAt.Before(observation.ExpiresAt) {
 		decision.Reason = DecisionObservationStale
 		pauseUnknownTimers(&decision, instance, evaluatedAt)
 		return decision, nil
 	}
 
-	breached := observationBreaches(rule, observation)
+	breached := observation.Status == ObservationVerifiedAbsence || observationBreaches(rule, observation)
 	recovered := observationRecovers(rule, observation, breached)
 	decision.ObservedValue = cloneFloat(observation.Value)
 
@@ -226,6 +287,9 @@ func validateInput(rule domain.AlertRule, instance domain.AlertInstance, observa
 
 	switch observation.Status {
 	case ObservationValid:
+		if observation.DerivedAbsence != nil {
+			return errors.New("real-source observation cannot contain derived absence evidence")
+		}
 		if strings.TrimSpace(observation.Identity) == "" {
 			return errors.New("valid observation identity is required")
 		}
@@ -248,11 +312,34 @@ func validateInput(rule domain.AlertRule, instance domain.AlertInstance, observa
 			}
 		}
 	case ObservationMissing, ObservationInvalid:
+		if observation.DerivedAbsence != nil {
+			return errors.New("missing or invalid observation cannot contain derived absence evidence")
+		}
 		if observation.Value != nil || observation.Condition != nil {
 			return errors.New("missing or invalid observation cannot contain a value")
 		}
 		if !observation.ExpiresAt.IsZero() {
 			return errors.New("missing or invalid observation cannot have an expiry time")
+		}
+	case ObservationVerifiedAbsence:
+		if observation.DerivedAbsence == nil {
+			return errors.New("verified absence observation requires derived evidence")
+		}
+		if rule.Metric != domain.AlertMetricNoMonitoringData {
+			return errors.New("derived absence is supported only for no_monitoring_data")
+		}
+		if err := ValidateDerivedAbsenceEvidence(*observation.DerivedAbsence); err != nil {
+			return err
+		}
+		if observation.DerivedAbsence.ServerID != rule.ServerID || observation.DerivedAbsence.ServerID != instance.ServerID {
+			return errors.New("derived absence server does not match the rule and instance")
+		}
+		if !observation.DerivedAbsence.EvaluatedAt.Equal(evaluatedAt) {
+			return errors.New("derived absence evaluation time does not match evaluator time")
+		}
+		if observation.Identity != "" || !observation.ObservedAt.IsZero() || !observation.ExpiresAt.IsZero() ||
+			observation.Value != nil || observation.Condition != nil {
+			return errors.New("derived absence cannot contain real-source observation fields")
 		}
 	default:
 		return fmt.Errorf("observation status %q is invalid", observation.Status)

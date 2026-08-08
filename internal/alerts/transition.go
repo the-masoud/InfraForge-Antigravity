@@ -27,11 +27,12 @@ const (
 )
 
 type TransitionRequest struct {
-	RuleID      int64
-	InstanceID  int64
-	SampleID    *int64
-	Observation *ObservationReference
-	Decision    EvaluationDecision
+	RuleID         int64
+	InstanceID     int64
+	SampleID       *int64
+	Observation    *ObservationReference
+	DerivedAbsence *DerivedAbsenceEvidence
+	Decision       EvaluationDecision
 }
 
 type ObservationReference struct {
@@ -108,6 +109,29 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 	if decision.ObservedValue != nil && (math.IsNaN(*decision.ObservedValue) || math.IsInf(*decision.ObservedValue, 0)) {
 		return errors.New("alert transition observed value must be finite")
 	}
+	if request.Observation != nil && request.DerivedAbsence != nil {
+		return errors.New("alert transition cannot mix real-source and derived-absence provenance")
+	}
+	if request.DerivedAbsence != nil {
+		if err := ValidateDerivedAbsenceEvidence(*request.DerivedAbsence); err != nil {
+			return err
+		}
+		if request.SampleID != nil {
+			return errors.New("derived absence cannot use a metrics sample cursor")
+		}
+		if decision.ObservationStatus != ObservationVerifiedAbsence {
+			return errors.New("derived absence requires verified-absence decision status")
+		}
+		if decision.ObservationIdentity != request.DerivedAbsence.Identity {
+			return errors.New("alert decision absence identity does not match its typed evidence")
+		}
+		if !decision.ObservationTimestamp.IsZero() {
+			return errors.New("derived absence decision cannot contain a source timestamp")
+		}
+		if !decision.EvaluatedAt.Equal(request.DerivedAbsence.EvaluatedAt) {
+			return errors.New("alert decision evaluation time does not match derived evidence")
+		}
+	}
 	if request.Observation != nil {
 		identity, err := CanonicalObservationIdentity(*request.Observation)
 		if err != nil {
@@ -141,13 +165,23 @@ func ValidateTransitionRequest(request TransitionRequest) error {
 		if request.SampleID != nil {
 			return errors.New("missing or invalid alert decision cannot have a metrics sample cursor")
 		}
+		if request.DerivedAbsence != nil {
+			return errors.New("missing or invalid alert decision cannot have derived absence evidence")
+		}
+	case ObservationVerifiedAbsence:
+		if request.DerivedAbsence == nil {
+			return errors.New("verified absence decision requires typed derived evidence")
+		}
+		if request.Observation != nil || request.SampleID != nil || decision.ObservedValue != nil {
+			return errors.New("verified absence decision contains mixed provenance")
+		}
 	default:
 		return fmt.Errorf("alert transition observation status %q is invalid", decision.ObservationStatus)
 	}
 	if decision.Transition == nil {
 		return nil
 	}
-	if decision.ObservationStatus != ObservationValid {
+	if decision.ObservationStatus != ObservationValid && decision.ObservationStatus != ObservationVerifiedAbsence {
 		return errors.New("state transition requires a valid observation")
 	}
 	intent := decision.Transition

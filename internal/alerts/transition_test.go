@@ -263,3 +263,36 @@ func TestTypedObservationReference(t *testing.T) {
 		t.Fatal("timestamp mismatch accepted")
 	}
 }
+
+func TestDerivedAbsenceTransitionRequestValidation(t *testing.T) {
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	evidence, err := NewDerivedAbsenceEvidence(3, now, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := TransitionRequest{RuleID: 1, InstanceID: 2, DerivedAbsence: &evidence,
+		Decision: EvaluationDecision{NextState: domain.AlertStateFiring, ExpectedRuleRevision: 1,
+			ExpectedInstanceRevision: 1, EvaluatedAt: now, ObservationStatus: ObservationVerifiedAbsence,
+			ObservationIdentity: evidence.Identity, Transition: &TransitionIntent{Type: domain.AlertEventFiringStarted,
+				FromState: domain.AlertStateOK, ToState: domain.AlertStateFiring}}}
+	if err := ValidateTransitionRequest(request); err != nil {
+		t.Fatal(err)
+	}
+
+	mixed := request
+	mixed.Observation = &ObservationReference{Source: domain.AlertObservationMetricsSample, SourceID: 1, SourceTimestamp: now}
+	if err := ValidateTransitionRequest(mixed); err == nil {
+		t.Fatal("mixed real and derived provenance accepted")
+	}
+	mixed = request
+	sampleID := int64(1)
+	mixed.SampleID = &sampleID
+	if err := ValidateTransitionRequest(mixed); err == nil {
+		t.Fatal("derived absence sample cursor accepted")
+	}
+	mismatch := request
+	mismatch.Decision.ObservationIdentity += ":forged"
+	if err := ValidateTransitionRequest(mismatch); err == nil {
+		t.Fatal("derived absence identity mismatch accepted")
+	}
+}

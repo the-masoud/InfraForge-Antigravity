@@ -16,6 +16,70 @@ import (
 var _ alertcore.TransitionRepository = (*Store)(nil)
 
 var ErrObservationOutOfOrder = errors.New("alert observation is older than the accepted watermark")
+var ErrAbsenceNoLongerValid = errors.New("derived absence is no longer valid")
+
+type alertTransitionTransaction interface {
+	alertEventTransaction
+	Commit() error
+	Rollback() error
+}
+
+type immediateAlertTransition struct {
+	conn *sql.Conn
+	done bool
+}
+
+func (t *immediateAlertTransition) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.conn.QueryRowContext(ctx, query, args...)
+}
+
+func (t *immediateAlertTransition) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.conn.ExecContext(ctx, query, args...)
+}
+
+func (t *immediateAlertTransition) Commit() error {
+	if t.done {
+		return sql.ErrTxDone
+	}
+	_, err := t.conn.ExecContext(context.Background(), `COMMIT`)
+	if err != nil {
+		_, _ = t.conn.ExecContext(context.Background(), `ROLLBACK`)
+	}
+	t.done = true
+	closeErr := t.conn.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func (t *immediateAlertTransition) Rollback() error {
+	if t.done {
+		return sql.ErrTxDone
+	}
+	_, err := t.conn.ExecContext(context.Background(), `ROLLBACK`)
+	t.done = true
+	closeErr := t.conn.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func beginAlertTransition(ctx context.Context, db *sql.DB, immediate bool) (alertTransitionTransaction, error) {
+	if !immediate {
+		return db.BeginTx(ctx, nil)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &immediateAlertTransition{conn: conn}, nil
+}
 
 func (s *Store) ApplyAlertTransition(
 	ctx context.Context,
@@ -24,7 +88,7 @@ func (s *Store) ApplyAlertTransition(
 	if err := alertcore.ValidateTransitionRequest(request); err != nil {
 		return alertcore.TransitionResult{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := beginAlertTransition(ctx, s.db, request.DerivedAbsence != nil)
 	if err != nil {
 		return alertcore.TransitionResult{}, fmt.Errorf("begin alert transition: %w", err)
 	}
@@ -55,6 +119,38 @@ func (s *Store) ApplyAlertTransition(
 	}
 	if instance.Revision != request.Decision.ExpectedInstanceRevision {
 		return alertcore.TransitionResult{}, ErrConflict
+	}
+	if request.DerivedAbsence != nil {
+		evidence := request.DerivedAbsence
+		if rule.Metric != domain.AlertMetricNoMonitoringData {
+			return alertcore.TransitionResult{}, errors.New("derived absence is supported only for no_monitoring_data")
+		}
+		if evidence.ServerID != instance.ServerID {
+			return alertcore.TransitionResult{}, errors.New("derived absence belongs to another server")
+		}
+		var freshExists int
+		cutoffUTC := evidence.Cutoff.UTC()
+		cutoffSecond := cutoffUTC.Format("2006-01-02T15:04:05")
+		// formatTime uses RFC3339Nano, whose optional fractional component is not
+		// lexically sortable within one second. Compare the fixed UTC second prefix
+		// first, then a right-padded numeric nanosecond fraction. A sample exactly at
+		// the cutoff is fresh, so verified absence requires no timestamp >= cutoff.
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM metrics_samples WHERE server_id=? AND (
+				substr(timestamp,1,19)>? OR (
+					substr(timestamp,1,19)=? AND
+					CAST(substr(
+						CASE WHEN instr(timestamp,'.')=0 THEN '0'
+						ELSE substr(timestamp,instr(timestamp,'.')+1) END || '000000000',1,9
+					) AS INTEGER)>=?
+				)
+			)
+		)`, instance.ServerID, cutoffSecond, cutoffSecond, cutoffUTC.Nanosecond()).Scan(&freshExists); err != nil {
+			return alertcore.TransitionResult{}, fmt.Errorf("verify derived absence: %w", err)
+		}
+		if freshExists != 0 {
+			return alertcore.TransitionResult{}, ErrAbsenceNoLongerValid
+		}
 	}
 	expectedSource, ok := domain.ExpectedAlertObservationSource(rule.Metric)
 	if !ok {
