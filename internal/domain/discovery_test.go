@@ -121,3 +121,28 @@ func TestDiscoveryResultAggregateBounds(t *testing.T) {
 		t.Fatal("discovered fact collection bound was not enforced")
 	}
 }
+
+func TestDiscoveryCapabilityResultValidation(t *testing.T) {
+	valid := []DiscoveryCapabilityResult{{Capability: DiscoveryCapabilitySystemInformation,
+		State: DiscoveryStatePartial, Issues: []DiscoveryIssue{{Code: DiscoveryIssueMalformed, Component: "os_release"}}}}
+	if err := validateDiscoveryCapabilityResults(valid); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := [][]DiscoveryCapabilityResult{
+		{{Capability: DiscoveryCapabilitySystemInformation, State: "unknown"}},
+		{{Capability: DiscoveryCapabilitySystemInformation, State: DiscoveryStateAvailable,
+			Issues: []DiscoveryIssue{{Code: DiscoveryIssueMalformed, Component: "os_release"}}}},
+		{{Capability: DiscoveryCapabilityServices, State: DiscoveryStateUnsupported}},
+		{{Capability: DiscoveryCapabilityServices, State: DiscoveryStateUnsupported,
+			Issues: []DiscoveryIssue{{Code: DiscoveryIssueUnsupported, Component: "capability"},
+				{Code: DiscoveryIssueUnsupported, Component: "capability"}}}},
+		{{Capability: DiscoveryCapabilitySystemInformation, State: DiscoveryStateFailed},
+			{Capability: DiscoveryCapabilitySystemInformation, State: DiscoveryStateFailed}},
+	}
+	for _, results := range tests {
+		if err := validateDiscoveryCapabilityResults(results); err == nil {
+			t.Fatalf("invalid capability results accepted: %+v", results)
+		}
+	}
+}

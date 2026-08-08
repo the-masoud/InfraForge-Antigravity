@@ -20,6 +20,7 @@ const (
 	MaxDiscoveryPayloadBytes = 1024 * 1024
 	MaxDiscoveryResultBytes  = 4 * 1024 * 1024
 	MaxDiscoveredFacts       = 4096
+	MaxDiscoveryIssues       = 64
 )
 
 type DiscoveryCapability string
@@ -49,10 +50,47 @@ type RawDiscoveryObservation struct {
 }
 
 type RawDiscoveryResult struct {
-	ServerID     int64
-	Source       DiscoverySource
-	CollectedAt  time.Time
-	Observations []RawDiscoveryObservation
+	ServerID          int64
+	Source            DiscoverySource
+	CollectedAt       time.Time
+	Observations      []RawDiscoveryObservation
+	CapabilityResults []DiscoveryCapabilityResult
+}
+
+type DiscoveryCapabilityState string
+
+const (
+	DiscoveryStateAvailable   DiscoveryCapabilityState = "available"
+	DiscoveryStatePartial     DiscoveryCapabilityState = "partial"
+	DiscoveryStateUnavailable DiscoveryCapabilityState = "unavailable"
+	DiscoveryStateDenied      DiscoveryCapabilityState = "denied"
+	DiscoveryStateUnsupported DiscoveryCapabilityState = "unsupported"
+	DiscoveryStateFailed      DiscoveryCapabilityState = "failed"
+)
+
+type DiscoveryIssueCode string
+
+const (
+	DiscoveryIssueUnavailable DiscoveryIssueCode = "source_unavailable"
+	DiscoveryIssuePermission  DiscoveryIssueCode = "permission_denied"
+	DiscoveryIssueMalformed   DiscoveryIssueCode = "malformed_result"
+	DiscoveryIssueOutputLimit DiscoveryIssueCode = "output_limit_exceeded"
+	DiscoveryIssueTimeout     DiscoveryIssueCode = "operation_timeout"
+	DiscoveryIssueExecutor    DiscoveryIssueCode = "executor_failure"
+	DiscoveryIssueUnsupported DiscoveryIssueCode = "unsupported_capability"
+)
+
+// DiscoveryIssue contains only code-controlled identifiers. It deliberately
+// excludes raw transport errors and remote output.
+type DiscoveryIssue struct {
+	Code      DiscoveryIssueCode
+	Component string
+}
+
+type DiscoveryCapabilityResult struct {
+	Capability DiscoveryCapability
+	State      DiscoveryCapabilityState
+	Issues     []DiscoveryIssue
 }
 
 // DiscoveredFact is normalized infrastructure knowledge produced by a provider.
@@ -67,10 +105,11 @@ type DiscoveredFact struct {
 }
 
 type DiscoveryResult struct {
-	ServerID    int64
-	Source      DiscoverySource
-	CollectedAt time.Time
-	Facts       []DiscoveredFact
+	ServerID          int64
+	Source            DiscoverySource
+	CollectedAt       time.Time
+	Facts             []DiscoveredFact
+	CapabilityResults []DiscoveryCapabilityResult
 }
 
 func ValidateDiscoveryRequest(request DiscoveryRequest) error {
@@ -129,6 +168,9 @@ func ValidateRawDiscoveryResult(result RawDiscoveryResult) error {
 			return fmt.Errorf("raw discovery result exceeds %d total payload bytes", MaxDiscoveryResultBytes)
 		}
 	}
+	if err := validateDiscoveryCapabilityResults(result.CapabilityResults); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -153,6 +195,70 @@ func ValidateDiscoveryResult(result DiscoveryResult) error {
 		}
 		if err := ValidateServerFact(fact); err != nil {
 			return fmt.Errorf("validate discovered fact %d: %w", index, err)
+		}
+	}
+	if err := validateDiscoveryCapabilityResults(result.CapabilityResults); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDiscoveryCapabilityResults(results []DiscoveryCapabilityResult) error {
+	if len(results) > MaxDiscoveryCapabilities {
+		return fmt.Errorf("discovery result exceeds %d capability results", MaxDiscoveryCapabilities)
+	}
+	seenCapabilities := make(map[DiscoveryCapability]struct{}, len(results))
+	for index, result := range results {
+		if err := validateDiscoveryIdentifier("capability", string(result.Capability), MaxFactNameLength); err != nil {
+			return fmt.Errorf("validate discovery capability result %d: %w", index, err)
+		}
+		if _, exists := seenCapabilities[result.Capability]; exists {
+			return fmt.Errorf("discovery capability result %q is duplicated", result.Capability)
+		}
+		seenCapabilities[result.Capability] = struct{}{}
+		switch result.State {
+		case DiscoveryStateAvailable, DiscoveryStatePartial, DiscoveryStateUnavailable,
+			DiscoveryStateDenied, DiscoveryStateUnsupported, DiscoveryStateFailed:
+		default:
+			return fmt.Errorf("discovery capability result %q has an invalid state", result.Capability)
+		}
+		if len(result.Issues) > MaxDiscoveryIssues {
+			return fmt.Errorf("discovery capability result %q exceeds %d issues", result.Capability, MaxDiscoveryIssues)
+		}
+		seenIssues := make(map[string]struct{}, len(result.Issues))
+		for _, issue := range result.Issues {
+			switch issue.Code {
+			case DiscoveryIssueUnavailable, DiscoveryIssuePermission, DiscoveryIssueMalformed,
+				DiscoveryIssueOutputLimit, DiscoveryIssueTimeout, DiscoveryIssueExecutor,
+				DiscoveryIssueUnsupported:
+			default:
+				return fmt.Errorf("discovery capability result %q contains an invalid issue code", result.Capability)
+			}
+			if err := validateDiscoveryIdentifier("issue component", issue.Component, MaxFactNameLength); err != nil {
+				return err
+			}
+			identity := string(issue.Code) + "\x00" + issue.Component
+			if _, exists := seenIssues[identity]; exists {
+				return fmt.Errorf("discovery capability result %q contains a duplicate issue", result.Capability)
+			}
+			seenIssues[identity] = struct{}{}
+		}
+		if result.State == DiscoveryStateAvailable && len(result.Issues) != 0 {
+			return fmt.Errorf("available discovery capability result %q cannot contain issues", result.Capability)
+		}
+		if result.State != DiscoveryStateAvailable && len(result.Issues) == 0 {
+			return fmt.Errorf("non-available discovery capability result %q requires an issue", result.Capability)
+		}
+		if result.State == DiscoveryStateUnsupported &&
+			(len(result.Issues) != 1 || result.Issues[0].Code != DiscoveryIssueUnsupported) {
+			return fmt.Errorf("unsupported discovery capability result %q requires one unsupported issue", result.Capability)
+		}
+		if result.State != DiscoveryStateUnsupported {
+			for _, issue := range result.Issues {
+				if issue.Code == DiscoveryIssueUnsupported {
+					return fmt.Errorf("supported discovery capability result %q contains an unsupported issue", result.Capability)
+				}
+			}
 		}
 	}
 	return nil

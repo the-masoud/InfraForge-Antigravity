@@ -73,6 +73,12 @@ The `Provider` interface exposes its source and capabilities and accepts one con
 
 No provider implementation exists in Phase 3A.2.
 
+Phase 3A.4A adds the first transport-independent Linux provider core for system
+and basic hardware facts. Its closed typed operations, parsers, capability
+outcomes, bounds, and deferred runtime boundary are documented in
+`docs/linux-discovery-provider.md`. It does not add a transport or persistence
+orchestration.
+
 ## Layer boundaries
 
 ### Domain
