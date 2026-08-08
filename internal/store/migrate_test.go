@@ -37,7 +37,7 @@ func TestFreshDatabaseMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.CurrentVersion != 7 || status.LatestVersion != 7 || status.Fresh || len(status.Pending) != 0 {
+	if status.CurrentVersion != 8 || status.LatestVersion != 8 || status.Fresh || len(status.Pending) != 0 {
 		t.Fatalf("unexpected migration status: %+v", status)
 	}
 	if err := integrityCheck(ctx, repository.db); err != nil {
@@ -52,6 +52,10 @@ func TestFreshDatabaseMigration(t *testing.T) {
 		"idx_alert_transition_events_server_time",
 		"idx_alert_transition_events_rule_time",
 		"idx_alert_transition_events_instance_time",
+		"idx_server_facts_server_id",
+		"idx_server_facts_server_category",
+		"idx_server_facts_server_category_name",
+		"idx_server_facts_category_name",
 	} {
 		var count int
 		if err := repository.db.QueryRowContext(ctx,
@@ -112,7 +116,7 @@ func TestAdoptPrototypeAndCreateBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if manifest.SHA256 != actualHash || manifest.FromVersion != 1 ||
-		manifest.ToVersion != 7 || manifest.AppVersion != "test" {
+		manifest.ToVersion != 8 || manifest.AppVersion != "test" {
 		t.Fatalf("invalid backup manifest: %+v", manifest)
 	}
 	backupDB, err := openSQLite(backups[0], time.Second, false, true)
@@ -155,7 +159,7 @@ func TestMigrationChecksumDriftAndFutureVersion(t *testing.T) {
 		match  string
 	}{
 		{"checksum drift", `UPDATE schema_migrations SET checksum='changed' WHERE version=1`, "checksum"},
-		{"future version", `INSERT INTO schema_migrations VALUES(8,'future','x','test','2026-01-01T00:00:00Z',0)`, "newer"},
+		{"future version", `INSERT INTO schema_migrations VALUES(9,'future','x','test','2026-01-01T00:00:00Z',0)`, "newer"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dir := t.TempDir()
