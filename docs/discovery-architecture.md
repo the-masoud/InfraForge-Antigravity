@@ -79,6 +79,11 @@ outcomes, bounds, and deferred runtime boundary are documented in
 `docs/linux-discovery-provider.md`. It does not add a transport or persistence
 orchestration.
 
+Phase 3A.4B separates scalar facts from multi-item current inventory and adds a
+pure bounded snapshot reconciliation model. Complete snapshots alone establish
+authoritative absence; incomplete observations cannot produce removal evidence.
+See `docs/inventory-reconciliation.md`. No collector or persistence is added.
+
 ## Layer boundaries
 
 ### Domain
