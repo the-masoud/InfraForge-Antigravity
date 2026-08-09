@@ -38,6 +38,18 @@ type Manager struct {
 	hostKeys hostKeyStore
 }
 
+// HostKeyMismatchError contains only public host identity data. It allows a
+// caller to diagnose a failed pin without weakening verification.
+type HostKeyMismatchError struct {
+	Algorithm string
+	Expected  string
+	Presented string
+}
+
+func (err *HostKeyMismatchError) Error() string {
+	return fmt.Sprintf("SSH host key mismatch: algorithm %s, expected %s, received %s", err.Algorithm, err.Expected, err.Presented)
+}
+
 type CommandResult struct {
 	ExitCode  int    `json:"exitCode"`
 	Stdout    string `json:"stdout"`
@@ -94,10 +106,14 @@ func (m *Manager) connect(ctx context.Context, server domain.ServerSecret, appro
 	}
 
 	var observedFingerprint string
+	var observedAlgorithm string
+	var hostKeyMismatch bool
 	hostKeyCallback := func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		observedFingerprint = ssh.FingerprintSHA256(key)
+		observedAlgorithm = key.Type()
 		if server.HostFingerprint != "" && server.HostFingerprint != observedFingerprint {
-			return fmt.Errorf("SSH host key mismatch: expected %s, received %s", server.HostFingerprint, observedFingerprint)
+			hostKeyMismatch = true
+			return errors.New("SSH host key mismatch")
 		}
 		if server.HostFingerprint == "" && !approveUnknown {
 			return fmt.Errorf("SSH host key is unapproved: %s; explicitly approve this fingerprint before connecting", observedFingerprint)
@@ -125,6 +141,13 @@ func (m *Manager) connect(ctx context.Context, server domain.ServerSecret, appro
 	connection, channels, requests, err := ssh.NewClientConn(raw, address, config)
 	if err != nil {
 		raw.Close()
+		if hostKeyMismatch {
+			return nil, observedFingerprint, &HostKeyMismatchError{
+				Algorithm: observedAlgorithm,
+				Expected:  server.HostFingerprint,
+				Presented: observedFingerprint,
+			}
+		}
 		return nil, observedFingerprint, fmt.Errorf("SSH handshake failed: %w", err)
 	}
 	_ = raw.SetDeadline(time.Time{})

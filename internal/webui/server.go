@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/infraforge/infraforge/internal/discoveryapp"
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
 	metricengine "github.com/infraforge/infraforge/internal/metrics"
@@ -58,6 +59,7 @@ type Server struct {
 	secureCookie bool
 	policy       *controlpolicy.Service
 	externalURL  string
+	discovery    *discoveryapp.Service
 }
 
 type SecurityOptions struct {
@@ -68,6 +70,7 @@ type SecurityOptions struct {
 	SecureCookie    bool
 	Policy          *controlpolicy.Service
 	ExternalURL     string
+	Discovery       *discoveryapp.Service
 }
 
 func New(
@@ -99,6 +102,7 @@ func NewSecure(
 		secureCookie: security.SecureCookie,
 		policy:       security.Policy,
 		externalURL:  strings.TrimRight(security.ExternalURL, "/"),
+		discovery:    security.Discovery,
 	}
 	if len(readiness) > 0 {
 		server.readiness = readiness[0]
@@ -134,6 +138,9 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("DELETE /api/servers/{id}", s.deleteServer)
 	mux.HandleFunc("POST /api/servers/{id}/archive", s.archiveServer)
 	mux.HandleFunc("POST /api/servers/{id}/check", s.checkServer)
+	mux.HandleFunc("POST /api/servers/{id}/discover", s.discoverServer)
+	mux.HandleFunc("GET /api/servers/{id}/intelligence", s.serverIntelligence)
+	mux.HandleFunc("GET /api/servers/{id}/inventory/{scope}", s.serverInventory)
 	mux.HandleFunc("GET /api/servers/{id}/status", s.serverStatus)
 	mux.HandleFunc("GET /api/servers/{id}/services", s.serverServices)
 	mux.HandleFunc("GET /api/servers/{id}/logs", s.serverLogs)

@@ -52,7 +52,8 @@ func (s *Store) CreateOrUpdateFact(ctx context.Context, fact domain.ServerFact) 
 			source=excluded.source,
 			metadata=excluded.metadata,
 			collected_at=excluded.collected_at,
-			updated_at=excluded.updated_at
+			updated_at=CASE WHEN excluded.updated_at < server_facts.created_at
+				THEN server_facts.created_at ELSE excluded.updated_at END
 		WHERE excluded.collected_at > server_facts.collected_at`,
 		fact.ServerID, fact.Category, fact.Name, fact.Value, fact.ValueType,
 		fact.Version, fact.Source, fact.Metadata, formatFactTime(fact.CollectedAt), now, now)

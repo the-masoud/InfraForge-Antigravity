@@ -1,7 +1,7 @@
 const state = {
   servers: [], status: null, audit: [], monitors: [], jobs: [], approvals: [],
   actor: null, editing: null, query: "",
-  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, metricsRange: "24h", historyTable: false, historyRequest: null }
+  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null }
 };
 const $ = (selector) => document.querySelector(selector);
 const list = $("#server-list");
@@ -234,6 +234,9 @@ function openServerDetails(server, check = null) {
     failedServices: null,
     logs: null,
     history: null,
+	intelligence: null,
+	serviceInventory: null,
+	packages: null,
     metricsRange: "24h",
     historyTable: false,
     historyRequest: null
@@ -249,6 +252,8 @@ function openServerDetails(server, check = null) {
     button.classList.toggle("active", button.dataset.detailsTab === "overview")
   );
   detailsDialog.showModal();
+	const discoverButton = detailsDialog.querySelector("[data-discover-now]");
+	if (discoverButton) discoverButton.hidden = !can("operations.write");
   loadDetailsTab("overview", !state.details.status);
 }
 
@@ -446,8 +451,36 @@ function historyMarkup(history) {
   return controls + charts + table;
 }
 
+function discoveryMarkup(intelligence) {
+  const facts = intelligence?.facts || [];
+  const run = intelligence?.latestRun;
+  const fact = (category, name) => facts.find(item => item.category === category && item.name === name);
+  const value = (category, name) => fact(category, name)?.value || "Unavailable";
+  const outcome = state => `<span class="status-badge status-${escapeHTML(state || "unknown")}">${escapeHTML(state || "not collected")}</span>`;
+  return `<div class="details-section">
+    <section class="summary-card"><h3>Latest discovery</h3>${run ? `<p><strong>${escapeHTML(run.overallOutcome)}</strong> · ${escapeHTML(formatDate(run.finishedAt || run.startedAt))}</p><div class="health-checks"><span>System ${outcome(run.systemOutcome)}</span><span>Hardware ${outcome(run.hardwareOutcome)}</span><span>Services ${outcome(run.servicesOutcome)}</span><span>Packages ${outcome(run.packagesOutcome)}</span></div>` : `<div class="details-state compact">Discovery has not run for this server.</div>`}</section>
+    <div class="overview-grid"><article><h3>System</h3><dl><dt>OS</dt><dd>${escapeHTML(value("system","os_name"))}</dd><dt>Version</dt><dd>${escapeHTML(value("system","os_version_id"))}</dd><dt>Kernel</dt><dd>${escapeHTML(value("system","kernel_release"))}</dd><dt>Architecture</dt><dd>${escapeHTML(value("system","machine_architecture"))}</dd><dt>Hostname</dt><dd>${escapeHTML(value("system","hostname"))}</dd></dl></article><article><h3>Hardware</h3><dl><dt>Logical CPUs</dt><dd>${escapeHTML(value("hardware","online_logical_cpu_count"))}</dd><dt>Memory</dt><dd>${escapeHTML(value("hardware","mem_total_bytes"))} bytes</dd></dl></article></div>
+    <p class="details-notice">Infrastructure facts describe what exists. Metrics and monitoring history remain separate operational evidence.</p>
+  </div>`;
+}
+
+function inventoryMarkup(data, kind) {
+  const items = data?.items || [];
+  const query = kind === "packages" ? `<label>Search <input id="inventory-search" type="search" placeholder="Filter package, architecture, or version"></label>` : `<label>Search <input id="inventory-search" type="search" placeholder="Filter service or unit-file state"></label>`;
+  const rows = items.map(item => {
+    const attrs = item.attributes || {};
+    return kind === "packages" ? `<tr data-inventory-text="${escapeHTML(`${attrs.package_name || item.identity} ${attrs.architecture || ""} ${attrs.version || ""}`.toLowerCase())}"><td><code>${escapeHTML(attrs.package_name || item.identity)}</code></td><td>${escapeHTML(attrs.architecture || "")}</td><td>${escapeHTML(attrs.version || "")}</td><td>${escapeHTML(formatDate(item.collectedAt))}</td></tr>` : `<tr data-inventory-text="${escapeHTML(`${item.identity} ${attrs.unit_file_state || ""} ${attrs.preset || ""}`.toLowerCase())}"><td><code>${escapeHTML(item.identity)}</code></td><td>${escapeHTML(attrs.unit_file_state || "")}</td><td>${escapeHTML(attrs.preset || "")}</td><td>${escapeHTML(formatDate(item.collectedAt))}</td></tr>`;
+  }).join("");
+  return `<div class="details-toolbar">${query}<span>${items.length}${data?.more ? "+" : ""} current records</span></div>${items.length ? `<div class="details-table-scroll"><table class="details-table"><thead><tr>${kind === "packages" ? "<th>Package</th><th>Architecture</th><th>Version</th>" : "<th>Service</th><th>Unit-file state</th><th>Preset</th>"}<th>Collected</th></tr></thead><tbody>${rows}</tbody></table></div>${data?.more ? `<button class="button button-quiet" data-inventory-more="${kind}">Load more</button>` : ""}` : `<div class="details-state">No authoritative ${escapeHTML(kind)} inventory is available. Run discovery first.</div>`}`;
+}
+
+function findingsMarkup(intelligence) {
+  const items = intelligence?.findings || [];
+  return items.length ? `<div class="journal-list">${items.map(item => `<article><time>${escapeHTML(formatDate(item.observedAt))}</time><span class="status-badge">${escapeHTML(item.severity)}</span><h3>${escapeHTML(item.summary)}</h3><p>${escapeHTML(item.explanation)}</p><strong>Recommendation</strong><p>${escapeHTML(item.recommendation)}</p></article>`).join("")}</div>` : `<div class="details-state"><strong>No active infrastructure findings.</strong><p>InfraForge found no deterministic Phase 3 discovery issue requiring operator attention.</p></div>`;
+}
+
 function renderDetails() {
-  const { server, tab, status, services, failedServices, logs, history } = state.details;
+  const { server, tab, status, services, failedServices, logs, history, intelligence, serviceInventory, packages } = state.details;
   if (!server) return;
   if (tab === "overview") detailsContent.innerHTML = overviewMarkup(server, status);
   if (tab === "hardware") detailsContent.innerHTML = hardwareMarkup(status);
@@ -456,6 +489,10 @@ function renderDetails() {
   if (tab === "services") detailsContent.innerHTML = servicesMarkup(services || [], failedServices || []);
   if (tab === "logs") detailsContent.innerHTML = logsMarkup(logs || []);
   if (tab === "history") detailsContent.innerHTML = historyMarkup(history || []);
+	if (tab === "discovery") detailsContent.innerHTML = discoveryMarkup(intelligence);
+	if (tab === "service-inventory") detailsContent.innerHTML = inventoryMarkup(serviceInventory, "services");
+	if (tab === "packages") detailsContent.innerHTML = inventoryMarkup(packages, "packages");
+	if (tab === "findings") detailsContent.innerHTML = findingsMarkup(intelligence);
 }
 
 async function loadDetailsTab(tab, force = false) {
@@ -510,6 +547,15 @@ async function loadDetailsTab(tab, force = false) {
 		details.historyRequest = null;
 		details.history = result;
       }
+	} else if (tab === "discovery" || tab === "findings") {
+	  if (force || !details.intelligence) {
+		const result = await api(`/api/servers/${details.server.id}/intelligence`);
+		details.intelligence = result.intelligence;
+	  }
+	} else if (tab === "service-inventory" || tab === "packages") {
+	  const key = tab === "packages" ? "packages" : "serviceInventory";
+	  const scope = tab === "packages" ? "packages" : "services";
+	  if (force || !details[key]) details[key] = await api(`/api/servers/${details.server.id}/inventory/${scope}?limit=200`);
     }
     renderDetails();
     if (tab === "services") {
@@ -736,6 +782,22 @@ detailsDialog.addEventListener("click", event => {
     loadDetailsTab("services", true);
   }
   if (event.target.closest("[data-export-report]")) exportServerReport();
+	const discover = event.target.closest("[data-discover-now]");
+	if (discover) {
+	  discover.disabled = true; discover.textContent = "Discovering…";
+	  api(`/api/servers/${state.details.server.id}/discover`, { method: "POST", body: "{}" }).then(result => {
+		state.details.intelligence = null; state.details.serviceInventory = null; state.details.packages = null;
+		notify(`Discovery ${result.result.run.overallOutcome}`); return loadDetailsTab("discovery", true);
+	  }).catch(error => notify(error.message, true)).finally(() => { discover.disabled = false; discover.textContent = "Discover Now"; });
+	  return;
+	}
+	const more = event.target.closest("[data-inventory-more]");
+	if (more) {
+	  const kind = more.dataset.inventoryMore; const key = kind === "packages" ? "packages" : "serviceInventory";
+	  const current = state.details[key];
+	  api(`/api/servers/${state.details.server.id}/inventory/${kind}?limit=200&after=${current.next}`).then(next => { state.details[key] = { items: [...current.items, ...next.items], next: next.next, more: next.more }; renderDetails(); }).catch(error => notify(error.message, true));
+	  return;
+	}
   if (event.target.closest("#service-apply")) {
     state.details.services = null;
     loadDetailsTab("services", true);
@@ -757,9 +819,14 @@ detailsDialog.addEventListener("change", event => {
 		renderDetails();
 	}
 });
+detailsDialog.addEventListener("input", event => {
+	if (!event.target.matches("#inventory-search")) return;
+	const query = event.target.value.trim().toLowerCase();
+	detailsContent.querySelectorAll("[data-inventory-text]").forEach(row => row.hidden = query && !row.dataset.inventoryText.includes(query));
+});
 detailsDialog.addEventListener("close", () => {
 	if (state.details.historyRequest) state.details.historyRequest.abort();
-  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, metricsRange: "24h", historyTable: false, historyRequest: null };
+  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null };
   detailsContent.innerHTML = `<div class="details-state">Select a server to load details.</div>`;
 });
 

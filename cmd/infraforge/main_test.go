@@ -34,6 +34,26 @@ func cleanEnvironment(t *testing.T) {
 	}
 }
 
+func TestLiveProbePasswordUsesConfiguredOrSecurePrompt(t *testing.T) {
+	called := false
+	value, err := liveProbePassword("configured", func() ([]byte, error) { called = true; return []byte("prompted"), nil })
+	if err != nil || string(value) != "configured" || called {
+		t.Fatalf("value=%q called=%v err=%v", value, called, err)
+	}
+	clearBytes(value)
+}
+
+func TestReadLiveProbePasswordIsBoundedAndTrimsOnlyLineEnding(t *testing.T) {
+	value, err := readLiveProbePassword(strings.NewReader("safe validation value\r\n"))
+	if err != nil || string(value) != "safe validation value" {
+		t.Fatalf("value=%q err=%v", value, err)
+	}
+	clearBytes(value)
+	if _, err := readLiveProbePassword(strings.NewReader(strings.Repeat("x", 4097))); err == nil {
+		t.Fatal("oversized password input accepted")
+	}
+}
+
 func TestConfigCheckAndMigrationCommands(t *testing.T) {
 	cleanEnvironment(t)
 	dir := t.TempDir()
@@ -52,7 +72,7 @@ func TestConfigCheckAndMigrationCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.CurrentVersion != status.LatestVersion || status.CurrentVersion != 8 {
+	if status.CurrentVersion != status.LatestVersion || status.CurrentVersion != 9 {
 		t.Fatalf("unexpected migration status: %+v", status)
 	}
 }

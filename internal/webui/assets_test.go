@@ -71,6 +71,12 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 		"Only one sample is available. At least two samples are required to display a trend.",
 		"Network RX throughput",
 		"Network TX throughput",
+		"/discover",
+		"/intelligence",
+		"/inventory/",
+		"Discovery has not run for this server.",
+		"No authoritative",
+		"No active infrastructure findings.",
 	} {
 		if !strings.Contains(string(script), required) {
 			t.Fatalf("embedded UI is missing sensitive-data cleanup %q", required)
@@ -98,10 +104,14 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 	}
 	for _, tab := range []string{
 		"overview", "hardware", "storage", "network", "services", "logs", "history",
+		"discovery", "service-inventory", "packages", "findings",
 	} {
 		if !strings.Contains(string(page), `data-details-tab="`+tab+`"`) {
 			t.Fatalf("server details UI is missing %q tab", tab)
 		}
+	}
+	if !strings.Contains(string(page), "data-discover-now") {
+		t.Fatal("server details UI is missing Discover Now")
 	}
 }
 

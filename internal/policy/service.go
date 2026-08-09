@@ -97,6 +97,7 @@ func (s *Service) Evaluate(ctx context.Context, actor domain.Actor, operation Op
 	// Read-only inventory and health operations are safe built-ins. All remote
 	// mutation remains deny-by-default until an explicit allow policy exists.
 	if operation.Risk == "read" && (operation.Name == "server_check" ||
+		operation.Name == "server_discover" ||
 		operation.Name == "server_read_file" || operation.Name == "server_list_directory" ||
 		operation.Name == "server_status" || operation.Name == "server_services" ||
 		operation.Name == "server_logs" || operation.Name == "server_report") {

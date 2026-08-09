@@ -1602,7 +1602,24 @@ Still needed:
 6. Add restore drills and upgrade fixtures for every released schema.
 7. Split large remaining HTTP, MCP, SSH, and store files into focused packages.
 
-## 30. Rules for future contributors and AI agents
+## 30. Phase 3 infrastructure intelligence
+
+InfraForge can manually discover what exists on an enabled stored Linux server without exposing a shell or credentials to the caller. The authenticated **Discover Now** workflow resolves the encrypted server credential internally, requires its pinned SSH host fingerprint, enforces the policy-approved target network, and runs only the fixed read-only Linux discovery operations.
+
+Successful discovery stores canonical system and hardware facts in `server_facts`. Complete service unit-file and currently-installed dpkg enumerations are reconciled into current authoritative inventories. Inventory updates reject stale snapshots, treat identical equal-time snapshots as replay, reject conflicting equal-time snapshots, and commit each scope atomically. A failed or unavailable enumeration never becomes an authoritative empty inventory and therefore cannot remove the last valid baseline.
+
+Migration `0009_discovery_intelligence` adds current inventory baselines/items, bounded discovery run history, and current deterministic infrastructure findings. It does not duplicate metrics, monitoring history, alerts, credentials, or raw SSH output. Phase 2 remains authoritative for live metrics, service runtime inspection, and bounded secret-redacted logs.
+
+Authenticated routes:
+
+- `POST /api/servers/{id}/discover` — explicitly run stored-server read-only discovery (`operations.write` plus server policy authorization).
+- `GET /api/servers/{id}/intelligence` — current facts, bounded inventory summary, latest run, and findings (`servers.read`).
+- `GET /api/servers/{id}/inventory/services?after=&limit=` — cursor-paginated service unit-file inventory.
+- `GET /api/servers/{id}/inventory/packages?after=&limit=` — cursor-paginated installed-package inventory.
+
+The embedded server details UI shows discovery outcome, persisted system/hardware knowledge, searchable and paginated service/package inventories, and evidence-backed recommendations. Persistent log intelligence, vendor-specific AI/model integration, inferred infrastructure relationships, recurring discovery scheduling, and controlled action execution remain later phases behind their existing contracts.
+
+## 31. Rules for future contributors and AI agents
 
 When continuing this project:
 
@@ -1637,7 +1654,7 @@ govulncheck ./...
     cancellation, or host-key behavior.
 16. Update this README when behavior or completion status changes.
 
-## 31. Troubleshooting
+## 32. Troubleshooting
 
 ### `no administrator exists`
 
@@ -1706,7 +1723,7 @@ separately protected key that belongs to that backup.
 restricted HTTPS or use a local client such as Codex/Claude Code with a local
 HTTP or STDIO connection.
 
-## 32. License and security reporting
+## 33. License and security reporting
 
 See `LICENSE` for licensing and `SECURITY.md` for the security model and
 reporting guidance.
