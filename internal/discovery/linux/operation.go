@@ -23,12 +23,14 @@ const (
 	OperationReadHostname
 	OperationReadOnlineCPUList
 	OperationReadMemoryInformation
+	OperationReadSystemdServiceUnitFiles
 )
 
 func ValidateDiscoveryOperation(operation DiscoveryOperation) error {
 	switch operation {
 	case OperationReadOSRelease, OperationReadKernelRelease, OperationReadMachineArchitecture,
-		OperationReadHostname, OperationReadOnlineCPUList, OperationReadMemoryInformation:
+		OperationReadHostname, OperationReadOnlineCPUList, OperationReadMemoryInformation,
+		OperationReadSystemdServiceUnitFiles:
 		return nil
 	default:
 		return ErrUnknownOperation
@@ -49,6 +51,8 @@ func (operation DiscoveryOperation) String() string {
 		return "read_online_cpu_list"
 	case OperationReadMemoryInformation:
 		return "read_memory_information"
+	case OperationReadSystemdServiceUnitFiles:
+		return "read_systemd_service_unit_files"
 	default:
 		return "unknown"
 	}

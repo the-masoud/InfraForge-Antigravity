@@ -186,6 +186,16 @@ func TestInvalidRequestAndMismatchedSourceExecuteNothing(t *testing.T) {
 }
 
 func TestUnknownOperationIsRejectedAndCannotComeFromRequest(t *testing.T) {
+	wantValues := []DiscoveryOperation{
+		OperationReadOSRelease, OperationReadKernelRelease, OperationReadMachineArchitecture,
+		OperationReadHostname, OperationReadOnlineCPUList, OperationReadMemoryInformation,
+		OperationReadSystemdServiceUnitFiles,
+	}
+	for index, operation := range wantValues {
+		if operation != DiscoveryOperation(index+1) || ValidateDiscoveryOperation(operation) != nil {
+			t.Fatalf("operation identity %s = %d, want %d", operation, operation, index+1)
+		}
+	}
 	if !errors.Is(ValidateDiscoveryOperation(DiscoveryOperation(255)), ErrUnknownOperation) {
 		t.Fatal("unknown operation was accepted")
 	}

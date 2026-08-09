@@ -69,4 +69,6 @@ Collectors report what was observed. The reconciler determines semantic change. 
 
 If snapshot B at T2 becomes authoritative before delayed snapshot A at T1, the future store must transactionally compare and reject A. Phase 3A.4B supplies the pure stale/equal/newer semantics but no database concurrency mechanism.
 
-Package, service, network, and container collectors and their identity-normalization rules remain unimplemented.
+Package, network, and container collectors and their identity-normalization rules remain unimplemented.
+
+Phase 3A.4C adds only the transport-independent systemd service unit-file inventory collector described in `docs/systemd-service-inventory.md`. Other service inventory sources remain unimplemented; service runtime and health observation also remain separate and unimplemented.
