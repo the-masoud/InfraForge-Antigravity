@@ -189,7 +189,7 @@ func TestUnknownOperationIsRejectedAndCannotComeFromRequest(t *testing.T) {
 	wantValues := []DiscoveryOperation{
 		OperationReadOSRelease, OperationReadKernelRelease, OperationReadMachineArchitecture,
 		OperationReadHostname, OperationReadOnlineCPUList, OperationReadMemoryInformation,
-		OperationReadSystemdServiceUnitFiles,
+		OperationReadSystemdServiceUnitFiles, OperationReadDpkgInstalledPackages,
 	}
 	for index, operation := range wantValues {
 		if operation != DiscoveryOperation(index+1) || ValidateDiscoveryOperation(operation) != nil {

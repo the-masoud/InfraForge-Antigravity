@@ -24,13 +24,14 @@ const (
 	OperationReadOnlineCPUList
 	OperationReadMemoryInformation
 	OperationReadSystemdServiceUnitFiles
+	OperationReadDpkgInstalledPackages
 )
 
 func ValidateDiscoveryOperation(operation DiscoveryOperation) error {
 	switch operation {
 	case OperationReadOSRelease, OperationReadKernelRelease, OperationReadMachineArchitecture,
 		OperationReadHostname, OperationReadOnlineCPUList, OperationReadMemoryInformation,
-		OperationReadSystemdServiceUnitFiles:
+		OperationReadSystemdServiceUnitFiles, OperationReadDpkgInstalledPackages:
 		return nil
 	default:
 		return ErrUnknownOperation
@@ -53,6 +54,8 @@ func (operation DiscoveryOperation) String() string {
 		return "read_memory_information"
 	case OperationReadSystemdServiceUnitFiles:
 		return "read_systemd_service_unit_files"
+	case OperationReadDpkgInstalledPackages:
+		return "read_dpkg_installed_packages"
 	default:
 		return "unknown"
 	}
