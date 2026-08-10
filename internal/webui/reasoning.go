@@ -92,7 +92,7 @@ func (s *Server) runReasoning(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	result, err := s.reasoning.Run(ctx, reasoningapp.RunRequest{ServerID: id, Requester: fmt.Sprintf("%s:%d", actor.Type, actor.ID), Objective: input.Objective})
+	result, err := s.reasoning.Run(ctx, reasoningapp.RunRequest{ServerID: id, Requester: fmt.Sprintf("%s:%d", actor.Type, actor.ID), Objective: input.Objective, AllowLogEvidence: actor.Can("knowledge.logs.read"), AllowRelationships: actor.Can("knowledge.relationships.read")})
 	if err != nil {
 		s.store.AddAudit(context.WithoutCancel(r.Context()), &id, "reasoning_run", "error", "bounded infrastructure reasoning failed")
 		code, status := "reasoning_failed", http.StatusBadGateway

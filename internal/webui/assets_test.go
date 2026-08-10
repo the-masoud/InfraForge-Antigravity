@@ -108,6 +108,7 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 	for _, tab := range []string{
 		"overview", "hardware", "storage", "network", "services", "logs", "history",
 		"discovery", "service-inventory", "packages", "findings", "reasoning",
+		"log-intelligence", "relationships", "discovery-schedule",
 	} {
 		if !strings.Contains(string(page), `data-details-tab="`+tab+`"`) {
 			t.Fatalf("server details UI is missing %q tab", tab)

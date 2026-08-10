@@ -240,7 +240,21 @@ func (s *Store) ServerIntelligence(ctx context.Context, serverID int64, inventor
 	if err != nil {
 		return domain.ServerIntelligence{}, err
 	}
-	return domain.ServerIntelligence{Server: server, Facts: facts, Services: services, Packages: packages, LatestRun: run, Findings: findings, GeneratedAt: time.Now().UTC()}, nil
+	logs, _, err := s.ListLogEvidence(ctx, serverID, 0, 50)
+	if err != nil {
+		return domain.ServerIntelligence{}, err
+	}
+	relationships, _, err := s.ListRelationships(ctx, serverID, 0, 100, false)
+	if err != nil {
+		return domain.ServerIntelligence{}, err
+	}
+	var schedule *domain.DiscoverySchedule
+	if value, scheduleErr := s.GetDiscoverySchedule(ctx, serverID); scheduleErr == nil {
+		schedule = &value
+	} else if !errors.Is(scheduleErr, ErrNotFound) {
+		return domain.ServerIntelligence{}, scheduleErr
+	}
+	return domain.ServerIntelligence{Server: server, Facts: facts, Services: services, Packages: packages, LatestRun: run, Findings: findings, LogEvidence: logs, Relationships: relationships, DiscoverySchedule: schedule, GeneratedAt: time.Now().UTC()}, nil
 }
 
 func (s *Store) ServerReasoningIntelligence(ctx context.Context, serverID int64, factLimit, inventoryLimit int) (domain.ServerIntelligence, bool, error) {

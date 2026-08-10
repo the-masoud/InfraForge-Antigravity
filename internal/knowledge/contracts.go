@@ -158,12 +158,16 @@ type InfrastructureResource struct {
 
 // InfrastructureRelationship is a future, non-persistent context concept.
 type InfrastructureRelationship struct {
+	ID         int64
 	ServerID   int64
+	Class      domain.RelationshipClass
 	Source     InfrastructureResource
 	Type       RelationshipType
 	Target     InfrastructureResource
 	Provenance domain.DiscoverySource
 	Confidence *float64
+	ObservedAt time.Time
+	State      domain.KnowledgeState
 }
 
 // InfrastructureContext is assembled on demand from authoritative systems. It
@@ -292,7 +296,7 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 		}
 	}
 	for _, relationship := range value.Relationships {
-		if relationship.ServerID != value.Server.ID || relationship.Source.Kind == "" ||
+		if relationship.ID < 1 || relationship.ServerID != value.Server.ID || (relationship.Class != domain.RelationshipObserved && relationship.Class != domain.RelationshipInferred) || relationship.ObservedAt.IsZero() || relationship.Source.Kind == "" ||
 			len(relationship.Source.Kind) > 64 || relationship.Source.Identifier == "" ||
 			len(relationship.Source.Identifier) > 256 || relationship.Target.Kind == "" ||
 			len(relationship.Target.Kind) > 64 || relationship.Target.Identifier == "" ||
@@ -308,6 +312,9 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 		}
 		if err := ValidateConfidence(relationship.Confidence); err != nil {
 			return err
+		}
+		if relationship.State != domain.KnowledgeCurrent && relationship.State != domain.KnowledgeStale {
+			return errors.New("infrastructure context relationship state is invalid")
 		}
 	}
 	for _, finding := range value.Findings {

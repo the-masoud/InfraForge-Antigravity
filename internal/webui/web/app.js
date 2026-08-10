@@ -241,6 +241,9 @@ function openServerDetails(server, check = null) {
 	serviceInventory: null,
 	packages: null,
 	reasoning: null,
+	logIntelligence: null,
+	relationships: null,
+	discoverySchedule: null,
     metricsRange: "24h",
     historyTable: false,
     historyRequest: null
@@ -489,6 +492,10 @@ function reasoningMarkup(history) {
   return `<div class="details-section"><form id="reasoning-form" class="reasoning-form"><label>Analysis objective<textarea name="objective" maxlength="2000" required placeholder="Explain the most likely cause of the current server issue and recommend safe next steps."></textarea></label><button class="button button-primary" ${can("reasoning.run")?"":"disabled"}>Analyze bounded evidence</button></form><p class="details-notice">Reasoning receives only bounded, server-scoped, normalized evidence. Results are advisory and cannot execute infrastructure actions.</p>${cards||`<div class="details-state">No reasoning runs exist for this server.</div>`}</div>`;
 }
 
+function logIntelligenceMarkup(data) { const items=data?.evidence||[]; return `<div class="details-section"><div class="details-toolbar"><button class="button button-primary" data-refresh-log-intelligence ${can("knowledge.logs.read")&&can("operations.read")?"":"disabled"}>Refresh bounded evidence</button><span>Sanitized before persistence · ${items.length}${data?.more?"+":""} records</span></div><p class="details-notice">Normalized operational evidence only. Authentication material, request identity metadata, credentials, and unlimited raw journal output are never persisted.</p>${items.length?`<div class="journal-list">${items.map(item=>`<article><time>${escapeHTML(formatDate(item.lastObserved))}</time><span class="status-badge">${escapeHTML(item.severity)}</span><code>${escapeHTML(item.service||item.source)}</code><p>${escapeHTML(item.message)}</p><small>${Number(item.occurrenceCount)} occurrence(s) · ${escapeHTML(item.state)} · ${escapeHTML(item.provenance)}</small></article>`).join("")}</div>`:`<div class="details-state">No persistent operational evidence is available. Refreshing is explicit and bounded.</div>`}</div>`; }
+function relationshipsMarkup(data) { const items=data?.relationships||[]; return `<div class="details-section"><p class="details-notice">Observed edges come from authoritative discovery. Inferred edges remain separately labeled and confidence-scored.</p>${items.length?`<div class="details-table-scroll"><table class="details-table"><thead><tr><th>Class</th><th>Source</th><th>Relationship</th><th>Target</th><th>State</th><th>Provenance</th></tr></thead><tbody>${items.map(item=>`<tr><td><span class="status-badge">${escapeHTML(item.class)}</span></td><td><code>${escapeHTML(item.sourceKind+":"+item.sourceIdentifier)}</code></td><td>${escapeHTML(item.type)}</td><td><code>${escapeHTML(item.targetKind+":"+item.targetIdentifier)}</code></td><td>${escapeHTML(item.state)}</td><td>${escapeHTML(item.provenance)}${item.confidence==null?"":` · ${Math.round(Number(item.confidence)*100)}%`}</td></tr>`).join("")}</tbody></table></div>`:`<div class="details-state">No current relationships are available. Run successful discovery first.</div>`}</div>`; }
+function discoveryScheduleMarkup(data){const item=data?.schedule;const enabled=Boolean(item?.enabled);return `<div class="details-section"><form id="discovery-schedule-form" class="reasoning-form"><label><input type="checkbox" name="enabled" ${enabled?"checked":""}> Enable recurring read-only discovery</label><label>Interval (seconds)<input type="number" name="intervalSeconds" min="300" max="2592000" value="${Number(item?.intervalSeconds||data?.defaults?.intervalSeconds||3600)}"></label><input type="hidden" name="revision" value="${Number(item?.revision||0)}"><button class="button button-primary" ${can("discovery.schedule")?"":"disabled"}>Save schedule</button></form><div class="overview-grid"><article><small>STATE</small><strong>${escapeHTML(item?.state||"disabled")}</strong></article><article><small>NEXT RUN</small><strong>${escapeHTML(formatDate(item?.nextRunAt))}</strong></article><article><small>LAST SUCCESS</small><strong>${escapeHTML(formatDate(item?.lastSuccessfulAt))}</strong></article><article><small>LAST FAILURE</small><strong>${escapeHTML(item?.failureCode||"None")}</strong></article></div><p class="details-notice">Schedules are opt-in, coalesce missed runs, skip overlap, and use the same pinned-host-key read-only discovery path as Discover Now. They never call AI automatically.</p></div>`}
+
 function renderDetails() {
   const { server, tab, status, services, failedServices, logs, history, intelligence, serviceInventory, packages } = state.details;
   if (!server) return;
@@ -504,6 +511,9 @@ function renderDetails() {
 	if (tab === "packages") detailsContent.innerHTML = inventoryMarkup(packages, "packages");
 	if (tab === "findings") detailsContent.innerHTML = findingsMarkup(intelligence);
 	if (tab === "reasoning") detailsContent.innerHTML = reasoningMarkup(state.details.reasoning);
+	if (tab === "log-intelligence") detailsContent.innerHTML = logIntelligenceMarkup(state.details.logIntelligence);
+	if (tab === "relationships") detailsContent.innerHTML = relationshipsMarkup(state.details.relationships);
+	if (tab === "discovery-schedule") detailsContent.innerHTML = discoveryScheduleMarkup(state.details.discoverySchedule);
 }
 
 async function loadDetailsTab(tab, force = false) {
@@ -569,6 +579,12 @@ async function loadDetailsTab(tab, force = false) {
 	  if (force || !details[key]) details[key] = await api(`/api/servers/${details.server.id}/inventory/${scope}?limit=200`);
 	} else if (tab === "reasoning") {
 	  if (force || !details.reasoning) details.reasoning = await api(`/api/servers/${details.server.id}/reasoning?limit=20`);
+	} else if (tab === "log-intelligence") {
+	  if (force || !details.logIntelligence) details.logIntelligence = await api(`/api/servers/${details.server.id}/log-intelligence?limit=100`);
+	} else if (tab === "relationships") {
+	  if (force || !details.relationships) details.relationships = await api(`/api/servers/${details.server.id}/relationships?limit=200`);
+	} else if (tab === "discovery-schedule") {
+	  if (force || !details.discoverySchedule) details.discoverySchedule = await api(`/api/servers/${details.server.id}/discovery-schedule`);
     }
     renderDetails();
     if (tab === "services") {
@@ -799,7 +815,7 @@ detailsDialog.addEventListener("click", event => {
 	if (discover) {
 	  discover.disabled = true; discover.textContent = "Discovering…";
 	  api(`/api/servers/${state.details.server.id}/discover`, { method: "POST", body: "{}" }).then(result => {
-		state.details.intelligence = null; state.details.serviceInventory = null; state.details.packages = null;
+		state.details.intelligence = null; state.details.serviceInventory = null; state.details.packages = null; state.details.relationships = null;
 		notify(`Discovery ${result.result.run.overallOutcome}`); return loadDetailsTab("discovery", true);
 	  }).catch(error => notify(error.message, true)).finally(() => { discover.disabled = false; discover.textContent = "Discover Now"; });
 	  return;
@@ -820,11 +836,27 @@ detailsDialog.addEventListener("click", event => {
     state.details.logs = null;
     loadDetailsTab("logs", true);
   }
+	const refreshEvidence = event.target.closest("[data-refresh-log-intelligence]");
+	if (refreshEvidence) {
+	  refreshEvidence.disabled = true;
+	  api(`/api/servers/${state.details.server.id}/log-intelligence/refresh`, { method: "POST", body: "{}" })
+	    .then(() => { state.details.logIntelligence = null; notify("Persistent log evidence refreshed."); return loadDetailsTab("log-intelligence", true); })
+	    .catch(error => notify(error.message, true)).finally(() => { refreshEvidence.disabled = false; });
+	}
 });
 detailsDialog.addEventListener("submit", event => {
 	if (!event.target.matches("#reasoning-form")) return;
 	event.preventDefault(); const button=event.target.querySelector("button"); const objective=new FormData(event.target).get("objective"); button.disabled=true; button.textContent="Analyzing…";
 	api(`/api/servers/${state.details.server.id}/reasoning`, {method:"POST",body:JSON.stringify({objective})}).then(()=>{state.details.reasoning=null;notify("Reasoning completed.");return loadDetailsTab("reasoning",true)}).catch(error=>notify(error.message,true)).finally(()=>{button.disabled=false;button.textContent="Analyze bounded evidence"});
+});
+detailsDialog.addEventListener("submit", event => {
+	if (!event.target.matches("#discovery-schedule-form")) return;
+	event.preventDefault();
+	const form = new FormData(event.target), button = event.target.querySelector("button");
+	button.disabled = true;
+	api(`/api/servers/${state.details.server.id}/discovery-schedule`, { method: "PUT", body: JSON.stringify({ enabled: form.get("enabled") === "on", intervalSeconds: Number(form.get("intervalSeconds")), revision: Number(form.get("revision")) }) })
+	  .then(result => { state.details.discoverySchedule = result; notify("Discovery schedule updated."); renderDetails(); })
+	  .catch(error => notify(error.message, true)).finally(() => { button.disabled = false; });
 });
 detailsDialog.addEventListener("change", event => {
 	if (event.target.matches("#metrics-range")) {
@@ -844,7 +876,7 @@ detailsDialog.addEventListener("input", event => {
 });
 detailsDialog.addEventListener("close", () => {
 	if (state.details.historyRequest) state.details.historyRequest.abort();
-  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, reasoning: null, metricsRange: "24h", historyTable: false, historyRequest: null };
+  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, reasoning: null, logIntelligence: null, relationships: null, discoverySchedule: null, metricsRange: "24h", historyTable: false, historyRequest: null };
   detailsContent.innerHTML = `<div class="details-state">Select a server to load details.</div>`;
 });
 

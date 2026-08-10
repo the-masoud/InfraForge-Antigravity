@@ -11,13 +11,16 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/infraforge/infraforge/internal/discoveryapp"
 	"github.com/infraforge/infraforge/internal/domain"
+	"github.com/infraforge/infraforge/internal/logintelligence"
 	"github.com/infraforge/infraforge/internal/policy"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
@@ -31,10 +34,27 @@ type Scheduler struct {
 	log   *slog.Logger
 	owner string
 
-	mu          sync.Mutex
-	serverLocks map[int64]*sync.Mutex
-	cancel      context.CancelFunc
-	wait        sync.WaitGroup
+	mu                sync.Mutex
+	serverLocks       map[int64]*sync.Mutex
+	cancel            context.CancelFunc
+	wait              sync.WaitGroup
+	discovery         *discoveryapp.Service
+	discoveryPolicy   *policy.Service
+	discoveryNetworks []netip.Prefix
+	discoverySlots    chan struct{}
+}
+
+func (s *Scheduler) ConfigureDiscovery(service *discoveryapp.Service, policyService *policy.Service, networks []netip.Prefix, concurrency int) {
+	if concurrency < 1 {
+		concurrency = 2
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	s.discovery = service
+	s.discoveryPolicy = policyService
+	s.discoveryNetworks = append([]netip.Prefix(nil), networks...)
+	s.discoverySlots = make(chan struct{}, concurrency)
 }
 
 func New(repository *store.Store, sshManager *sshx.Manager, logger *slog.Logger) *Scheduler {
@@ -49,6 +69,9 @@ func (s *Scheduler) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	s.cancel = cancel
 	if err := s.store.RecoverJobRuns(ctx); err != nil {
+		return err
+	}
+	if err := s.store.RecoverDiscoverySchedules(ctx, time.Now().UTC()); err != nil {
 		return err
 	}
 	s.wait.Add(1)
@@ -119,7 +142,102 @@ func (s *Scheduler) tick(ctx context.Context) {
 		s.log.Error("claim job failed", "error", err)
 	}
 	_ = s.store.DeleteExpiredHistory(ctx)
+	_, _ = s.store.ExpireInferredRelationships(ctx, time.Now().UTC())
+	_, _ = s.store.RefreshKnowledgeFreshness(ctx, time.Now().UTC())
 	s.deliverAlert(ctx)
+	if s.discovery != nil {
+		if schedule, claimErr := s.store.ClaimDueDiscovery(ctx, time.Now().UTC()); claimErr == nil {
+			select {
+			case s.discoverySlots <- struct{}{}:
+				s.wait.Add(1)
+				go func() { defer s.wait.Done(); defer func() { <-s.discoverySlots }(); s.runDiscovery(ctx, schedule) }()
+			default:
+				_ = s.store.FinishScheduledDiscovery(context.Background(), schedule.ServerID, false, "global_concurrency_limit", time.Now().UTC())
+			}
+		} else if !errors.Is(claimErr, store.ErrNotFound) && !errors.Is(claimErr, store.ErrConflict) {
+			s.log.Error("claim recurring discovery failed", "error", claimErr)
+		}
+	}
+}
+
+func (s *Scheduler) runDiscovery(parent context.Context, schedule domain.DiscoverySchedule) {
+	serverID := schedule.ServerID
+	if err := s.store.WriteAudit(parent, domain.AuditEvent{ServerID: &serverID, Action: "scheduled_discovery", Status: "started", Summary: "recurring read-only discovery started", ActorType: "system", PolicyDecision: "operator_enabled_schedule", Outcome: "started"}); err != nil {
+		_ = s.store.FinishScheduledDiscovery(context.Background(), schedule.ServerID, false, "audit_unavailable", time.Now().UTC())
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+	fail := func(code string) {
+		_ = s.store.FinishScheduledDiscovery(context.Background(), schedule.ServerID, false, code, time.Now().UTC())
+		_ = s.store.WriteAudit(context.Background(), domain.AuditEvent{ServerID: &serverID, Action: "scheduled_discovery", Status: "error", Summary: "recurring read-only discovery did not run", ActorType: "system", PolicyDecision: "operator_enabled_schedule", Outcome: code})
+	}
+	server, err := s.store.GetServer(ctx, schedule.ServerID)
+	if err != nil {
+		fail("server_unavailable")
+		return
+	}
+	if s.discoveryPolicy == nil {
+		fail("policy_unavailable")
+		return
+	}
+	decision, err := s.discoveryPolicy.Authorize(ctx, domain.Actor{Type: "system", Permissions: map[string]bool{"*": true}}, policy.Operation{Name: "server_discover", ServerID: server.ID, ServerName: server.Name, Host: server.Host, Risk: "read"}, 0)
+	if err != nil {
+		fail("policy_denied")
+		return
+	}
+	networks := decision.TargetCIDRs
+	if len(networks) == 0 {
+		networks = s.discoveryNetworks
+	}
+	result, err := s.discovery.DiscoverServer(ctx, schedule.ServerID, networks)
+	success := err == nil && (result.Run.OverallOutcome == "success" || result.Run.OverallOutcome == "partial")
+	if success {
+		s.refreshLogKnowledge(ctx, schedule.ServerID, networks)
+	}
+	code := ""
+	if err != nil {
+		code = "discovery_failed"
+		if errors.Is(err, store.ErrConflict) {
+			code = "overlap_skipped"
+		}
+	}
+	if finishErr := s.store.FinishScheduledDiscovery(context.Background(), schedule.ServerID, success, code, time.Now().UTC()); finishErr != nil {
+		s.log.Error("finish recurring discovery failed", "server_id", schedule.ServerID, "error", finishErr)
+	}
+	status := "success"
+	if !success {
+		status = "error"
+	}
+	_ = s.store.WriteAudit(context.Background(), domain.AuditEvent{ServerID: &serverID, Action: "scheduled_discovery", Status: status, Summary: "recurring read-only discovery completed", ActorType: "system", PolicyDecision: "operator_enabled_schedule", Outcome: status})
+}
+
+func (s *Scheduler) refreshLogKnowledge(ctx context.Context, serverID int64, allowedNetworks []netip.Prefix) {
+	server, err := s.store.GetServerSecret(ctx, serverID)
+	if err != nil {
+		return
+	}
+	resolved, err := policy.ResolveAllowedTarget(ctx, server.Host, allowedNetworks)
+	if err != nil {
+		return
+	}
+	server.Host = resolved.String()
+	logCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	entries, err := s.ssh.ReadJournal(logCtx, server, "", 100, 60, false, "info", false)
+	if err != nil {
+		return
+	}
+	items, err := logintelligence.Normalize(serverID, domain.LogSourceSystem, entries, time.Now().UTC())
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		if _, err = s.store.UpsertLogEvidence(ctx, item); err != nil {
+			return
+		}
+	}
+	_, _ = s.store.PruneLogEvidence(ctx, time.Now().UTC())
 }
 
 func (s *Scheduler) deliverAlert(ctx context.Context) {

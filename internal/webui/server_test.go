@@ -74,8 +74,8 @@ func TestHTTPDashboardAndMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 16 {
-		t.Fatalf("HTTP MCP returned %d tools, want 16", len(tools.Tools))
+	if len(tools.Tools) != 19 {
+		t.Fatalf("HTTP MCP returned %d tools, want 19", len(tools.Tools))
 	}
 }
 

@@ -1731,6 +1731,38 @@ continue normally and reasoning returns `provider_not_configured`.
 See [Phase 5 reasoning](docs/phase5-reasoning.md) for the security model,
 failure semantics, and data-flow details.
 
+## 30.3 Phase 6 continuous infrastructure knowledge
+
+Phase 6 owns the non-mutating continuous-knowledge pipeline: bounded persistent
+operational log evidence, typed observed and inferred infrastructure
+relationships stored in SQLite, explicitly enabled recurring discovery,
+continuous reconciliation, and bounded use of that evidence by the existing
+Phase 5 reasoning workflow. Log evidence is sanitized before persistence,
+deduplicated into deterministic time windows, cursor-paginated, and pruned by
+age and per-server limits. InfraForge remains an operational-evidence system,
+not an unlimited raw-log archive or SIEM.
+
+Observed relationships are deterministically derived from authoritative facts
+and complete inventory snapshots. Inferred relationships remain visibly and
+semantically separate, require evidence and confidence, and expire unless
+refreshed. Failed or partial collection never erases the last authoritative
+observed relationship baseline. Graph reads are server-scoped and bounded; no
+external graph database or unrestricted traversal is introduced.
+
+Recurring discovery is disabled for every existing server after upgrade. An
+operator with `discovery.schedule` must explicitly enable a schedule. The
+minimum interval is five minutes, missed runs are coalesced to one run after
+restart, same-server overlap is skipped, and global execution is bounded. It
+uses the exact verified, pinned-host-key, read-only discovery application path
+used by **Discover Now** and never invokes AI automatically.
+
+Phase 6 adds `knowledge.logs.read`, `knowledge.relationships.read`, and
+`discovery.schedule` permissions and exposes bounded API, MCP, and embedded UI
+surfaces. Runtime controlled remediation, action authorization/execution,
+rollback, and autonomous mutation are explicitly Phase 7 and remain inactive.
+
+See [Phase 6 continuous knowledge](docs/phase6-continuous-knowledge.md).
+
 ## 31. Rules for future contributors and AI agents
 
 When continuing this project:

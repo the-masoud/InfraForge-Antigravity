@@ -98,15 +98,56 @@ func (a *Assembler) ReadApprovedContext(ctx context.Context, request ContextRequ
 				state.State, state.Reason = ContextSectionUnavailable, "discovery_has_not_run"
 			}
 		case ContextSectionRelationships:
-			result.Relationships = inventoryRelationships(intelligence)
+			if source, ok := a.repository.(interface {
+				ListRelationships(context.Context, int64, int64, int, bool) ([]domain.InfrastructureRelationship, bool, error)
+			}); ok {
+				stored, more, relationshipErr := source.ListRelationships(ctx, request.ServerID, 0, MaxContextRelationships, false)
+				if relationshipErr != nil {
+					state.State, state.Reason = ContextSectionUnavailable, "relationship_query_failed"
+				} else {
+					for _, item := range stored {
+						result.Relationships = append(result.Relationships, InfrastructureRelationship{ID: item.ID, ServerID: item.ServerID, Class: item.Class, Source: InfrastructureResource{Kind: item.SourceKind, Identifier: item.SourceIdentifier}, Type: RelationshipType(item.Type), Target: InfrastructureResource{Kind: item.TargetKind, Identifier: item.TargetIdentifier}, Provenance: domain.DiscoverySource(item.Provenance), Confidence: item.Confidence, ObservedAt: item.ObservedAt, State: item.State})
+						if item.State == domain.KnowledgeStale {
+							state.State, state.Reason = ContextSectionPartial, "stale_relationship_evidence"
+						}
+					}
+					if more {
+						state.State, state.Reason = ContextSectionPartial, "relationship_limit_reached"
+					}
+				}
+			} else {
+				result.Relationships = inventoryRelationships(intelligence)
+			}
 			if intelligence.LatestRun == nil {
-				result.Relationships = nil
-				state.State, state.Reason = ContextSectionUnavailable, "discovery_has_not_run"
+				if len(result.Relationships) == 0 {
+					state.State, state.Reason = ContextSectionUnavailable, "discovery_has_not_run"
+				}
 			} else if intelligence.LatestRun.ServicesOutcome != domain.DiscoveryStateAvailable || intelligence.LatestRun.PackagesOutcome != domain.DiscoveryStateAvailable {
 				state.State, state.Reason = ContextSectionPartial, "latest_inventory_discovery_incomplete"
 			}
 		case ContextSectionLogs:
-			state.State, state.Reason = ContextSectionUnavailable, "persistent_log_intelligence_not_available"
+			if source, ok := a.repository.(interface {
+				ListLogEvidence(context.Context, int64, int64, int) ([]domain.PersistentLogEvidence, bool, error)
+			}); ok {
+				stored, more, logErr := source.ListLogEvidence(ctx, request.ServerID, 0, domain.MaxLogEvidence)
+				if logErr != nil {
+					state.State, state.Reason = ContextSectionUnavailable, "log_intelligence_query_failed"
+				} else {
+					for _, item := range stored {
+						result.Logs = append(result.Logs, domain.LogEvidence{Source: item.Source, Severity: item.Severity, ResourceType: "server", Resource: fmt.Sprint(item.ServerID), Service: item.Service, Message: item.Message, Classification: "normalized_operational_evidence", Reference: fmt.Sprintf("log:%d", item.ID), ObservedAt: item.LastObserved})
+						if item.State == domain.KnowledgeStale {
+							state.State, state.Reason = ContextSectionPartial, "stale_log_evidence"
+						}
+					}
+					if len(stored) == 0 {
+						state.State, state.Reason = ContextSectionUnavailable, "no_persistent_log_evidence"
+					} else if more {
+						state.State, state.Reason = ContextSectionPartial, "log_evidence_limit_reached"
+					}
+				}
+			} else {
+				state.State, state.Reason = ContextSectionUnavailable, "persistent_log_intelligence_not_available"
+			}
 		case ContextSectionIncidents:
 			state.State, state.Reason = ContextSectionUnavailable, "incident_history_not_available"
 		}
@@ -132,10 +173,10 @@ func inventoryRelationships(value domain.ServerIntelligence) []InfrastructureRel
 	items := make([]InfrastructureRelationship, 0, len(value.Services)+len(value.Packages))
 	server := InfrastructureResource{Kind: "server", Identifier: fmt.Sprintf("%d", value.Server.ID)}
 	for _, item := range value.Services {
-		items = append(items, InfrastructureRelationship{ServerID: value.Server.ID, Source: server, Type: RelationshipRunsService, Target: InfrastructureResource{Kind: "service", Identifier: item.Identity}, Provenance: item.Producer})
+		items = append(items, InfrastructureRelationship{ID: item.ID, ServerID: value.Server.ID, Class: domain.RelationshipObserved, Source: server, Type: RelationshipRunsService, Target: InfrastructureResource{Kind: "service", Identifier: item.Identity}, Provenance: item.Producer, ObservedAt: item.CollectedAt, State: domain.KnowledgeCurrent})
 	}
 	for _, item := range value.Packages {
-		items = append(items, InfrastructureRelationship{ServerID: value.Server.ID, Source: server, Type: RelationshipContainsPackage, Target: InfrastructureResource{Kind: "package", Identifier: item.Identity}, Provenance: item.Producer})
+		items = append(items, InfrastructureRelationship{ID: item.ID, ServerID: value.Server.ID, Class: domain.RelationshipObserved, Source: server, Type: RelationshipContainsPackage, Target: InfrastructureResource{Kind: "package", Identifier: item.Identity}, Provenance: item.Producer, ObservedAt: item.CollectedAt, State: domain.KnowledgeCurrent})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Type == items[j].Type {

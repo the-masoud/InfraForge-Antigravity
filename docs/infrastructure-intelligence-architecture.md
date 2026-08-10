@@ -186,3 +186,12 @@ Future implementations must enforce all of the following:
 ## Explicitly deferred
 
 This phase adds no SSH execution, remote command, discovery collector, agent, scheduler, worker, background job, remediation executor, AI model client, MCP tool, API endpoint, UI, runtime wiring, database table, or schema migration.
+
+## Phase ownership after Phase 5
+
+Phase 6, **Continuous Infrastructure Knowledge**, owns persistent sanitized log
+intelligence, observed/inferred relationship persistence and reconciliation,
+opt-in recurring discovery, continuous knowledge refresh, and bounded inclusion
+of those sources in approved reasoning context. Phase 7 owns controlled action
+authorization/runtime execution and remediation. A model proposal remains
+non-executable throughout Phase 6.

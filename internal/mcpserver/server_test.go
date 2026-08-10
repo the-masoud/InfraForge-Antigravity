@@ -16,6 +16,16 @@ import (
 
 type fakeRepository struct{}
 
+type phase6FakeRepository struct {
+	fakeRepository
+	listed bool
+}
+
+func (r *phase6FakeRepository) ListLogEvidence(context.Context, int64, int64, int) ([]domain.PersistentLogEvidence, bool, error) {
+	r.listed = true
+	return nil, false, nil
+}
+
 func (fakeRepository) ListServers(context.Context) ([]domain.Server, error) {
 	return []domain.Server{{ID: 1, Name: "test", Enabled: true}}, nil
 }
@@ -25,6 +35,18 @@ func TestReasoningToolRepeatsPermissionCheck(t *testing.T) {
 	ctx := identity.WithActor(context.Background(), domain.Actor{Type: "token", ID: 1, Permissions: map[string]bool{"servers.read": true}})
 	if _, _, err := svc.reasonServer(ctx, nil, reasoningInput{Server: "test", Objective: "diagnose"}); !errors.Is(err, controlpolicy.ErrDenied) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestPhase6MCPReadRepeatsPermissionAndServerScope(t *testing.T) {
+	repo := &phase6FakeRepository{}
+	svc := &service{store: repo}
+	ctx := identity.WithActor(context.Background(), domain.Actor{Type: "token", ID: 1, Permissions: map[string]bool{"knowledge.logs.read": true}, ServerIDs: map[int64]bool{2: true}})
+	if _, _, err := svc.logEvidence(ctx, nil, knowledgePageInput{Server: "test"}); !errors.Is(err, controlpolicy.ErrDenied) {
+		t.Fatalf("scope err=%v", err)
+	}
+	if repo.listed {
+		t.Fatal("unauthorized MCP read reached store")
 	}
 }
 func (fakeRepository) GetServer(context.Context, int64) (domain.Server, error) {
@@ -70,8 +92,8 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 17 {
-		t.Fatalf("got %d tools, want 17", len(result.Tools))
+	if len(result.Tools) != 20 {
+		t.Fatalf("got %d tools, want 20", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range result.Tools {
@@ -83,6 +105,7 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 		"server_run", "monitors_list", "monitor_get", "jobs_list", "job_submit",
 		"job_status", "job_cancel", "approvals_list", "approval_status",
 		"server_reason",
+		"server_log_evidence", "server_relationships", "discovery_schedule_get",
 	} {
 		if tools[name] == nil {
 			t.Errorf("missing tool %q", name)

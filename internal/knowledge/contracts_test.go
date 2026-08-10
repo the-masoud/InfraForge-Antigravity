@@ -5,6 +5,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/infraforge/infraforge/internal/domain"
 )
 
 func TestValidateContextRequest(t *testing.T) {
@@ -53,7 +55,7 @@ func TestValidateConfidence(t *testing.T) {
 func TestValidateInfrastructureContextBoundsAndSectionFailures(t *testing.T) {
 	now := time.Date(2026, 8, 8, 16, 0, 0, 0, time.UTC)
 	value := InfrastructureContext{Server: ServerIdentity{ID: 4, Name: "api"}, AssembledAt: now,
-		Relationships: []InfrastructureRelationship{{ServerID: 4,
+		Relationships: []InfrastructureRelationship{{ID: 1, ServerID: 4, Class: domain.RelationshipObserved, ObservedAt: now, State: domain.KnowledgeCurrent,
 			Source: InfrastructureResource{Kind: "service", Identifier: "api"},
 			Type:   RelationshipDependsOn, Target: InfrastructureResource{Kind: "database", Identifier: "postgres"}}},
 		SectionResults: []ContextSectionResult{{Section: ContextSectionLogs,

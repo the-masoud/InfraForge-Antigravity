@@ -11,6 +11,8 @@ import (
 	"github.com/infraforge/infraforge/internal/discovery/linuxrun"
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/inventory"
+	"github.com/infraforge/infraforge/internal/knowledge"
+	"github.com/infraforge/infraforge/internal/logintelligence"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
 	"github.com/infraforge/infraforge/internal/vault"
@@ -90,7 +92,7 @@ func TestVerticalDiscoveryPersistsFactsAndAuthoritativeInventories(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(intel.Facts) != 2 || len(intel.Services) != 3 || len(intel.Packages) != 2 || intel.LatestRun == nil {
+	if len(intel.Facts) != 2 || len(intel.Services) != 3 || len(intel.Packages) != 2 || len(intel.Relationships) != 5 || intel.LatestRun == nil {
 		t.Fatalf("intelligence=%+v", intel)
 	}
 }
@@ -155,5 +157,59 @@ func TestTrustFailurePreservesKnowledgeAndReturnsSafeError(t *testing.T) {
 	run, runErr := repository.LatestDiscoveryRun(context.Background(), server.ID)
 	if runErr != nil || run == nil || run.OverallOutcome != "failed" {
 		t.Fatalf("run=%+v err=%v", run, runErr)
+	}
+}
+
+func TestDiscoveryPreventsSameServerOverlap(t *testing.T) {
+	repository, server := testRepository(t)
+	now := time.Now().UTC()
+	service, _ := New(repository, sshx.New(repository), func() time.Time { return now })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	service.run = func(context.Context, sshtransport.Target, sshtransport.Credential) (linuxrun.Result, error) {
+		close(started)
+		<-release
+		return discoveryResult(t, server.ID, now, domain.DiscoveryStateAvailable, nil, nil), nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := service.DiscoverServer(context.Background(), server.ID, nil); done <- err }()
+	<-started
+	if _, err := service.DiscoverServer(context.Background(), server.ID, nil); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("overlap err=%v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPhase6ContinuousKnowledgeIntegration(t *testing.T) {
+	repository, server := testRepository(t)
+	now := time.Date(2026, 8, 10, 10, 0, 0, 0, time.UTC)
+	service, _ := New(repository, sshx.New(repository), func() time.Time { return now })
+	service.run = func(context.Context, sshtransport.Target, sshtransport.Credential) (linuxrun.Result, error) {
+		return discoveryResult(t, server.ID, now, domain.DiscoveryStateAvailable, map[string]map[string]string{"nginx.service": {"unit_file_state": "enabled"}}, map[string]map[string]string{"nginx:amd64": {"package_name": "nginx", "architecture": "amd64", "version": "1"}}), nil
+	}
+	if _, err := service.DiscoverServer(context.Background(), server.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := logintelligence.Normalize(server.ID, domain.LogSourceSystem, []domain.JournalEntry{{Timestamp: now, Service: "nginx.service", Priority: "3", Message: "worker failed token=secret-value"}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range logs {
+		if _, err = repository.UpsertLogEvidence(context.Background(), item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := knowledge.NewAssembler(repository).ReadApprovedContext(context.Background(), knowledge.ContextRequest{ServerID: server.ID, Sections: []knowledge.ContextSection{knowledge.ContextSectionIdentity, knowledge.ContextSectionFacts, knowledge.ContextSectionLogs, knowledge.ContextSectionRelationships}, AsOf: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctx.Logs) != 1 || len(ctx.Relationships) != 2 || len(ctx.Facts) != 2 {
+		t.Fatalf("context logs=%d relationships=%d facts=%d", len(ctx.Logs), len(ctx.Relationships), len(ctx.Facts))
+	}
+	if strings.Contains(ctx.Logs[0].Message, "secret-value") {
+		t.Fatal("secret reached approved reasoning context")
 	}
 }

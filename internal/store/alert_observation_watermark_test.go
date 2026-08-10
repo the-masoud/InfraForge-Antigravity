@@ -348,7 +348,7 @@ func TestAlertObservationWatermarkMigrationFromVersion6(t *testing.T) {
 		t.Fatalf("upgraded instance=%+v err=%v", instance, err)
 	}
 	status, err := InspectMigrations(ctx, path, time.Second)
-	if err != nil || status.CurrentVersion != 11 || status.LatestVersion != 11 {
+	if err != nil || status.CurrentVersion != 12 || status.LatestVersion != 12 {
 		t.Fatalf("status=%+v err=%v", status, err)
 	}
 	var source, sourceAt any

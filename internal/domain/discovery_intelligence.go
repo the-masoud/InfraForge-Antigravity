@@ -43,11 +43,14 @@ type InfrastructureFinding struct {
 }
 
 type ServerIntelligence struct {
-	Server      Server                  `json:"server"`
-	Facts       []ServerFact            `json:"facts"`
-	Services    []InventoryItem         `json:"services"`
-	Packages    []InventoryItem         `json:"packages"`
-	LatestRun   *DiscoveryRun           `json:"latestRun,omitempty"`
-	Findings    []InfrastructureFinding `json:"findings"`
-	GeneratedAt time.Time               `json:"generatedAt"`
+	Server            Server                       `json:"server"`
+	Facts             []ServerFact                 `json:"facts"`
+	Services          []InventoryItem              `json:"services"`
+	Packages          []InventoryItem              `json:"packages"`
+	LatestRun         *DiscoveryRun                `json:"latestRun,omitempty"`
+	Findings          []InfrastructureFinding      `json:"findings"`
+	LogEvidence       []PersistentLogEvidence      `json:"logEvidence,omitempty"`
+	Relationships     []InfrastructureRelationship `json:"relationships,omitempty"`
+	DiscoverySchedule *DiscoverySchedule           `json:"discoverySchedule,omitempty"`
+	GeneratedAt       time.Time                    `json:"generatedAt"`
 }

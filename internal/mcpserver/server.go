@@ -161,6 +161,11 @@ type reasoningInput struct {
 type reasoningOutput struct {
 	Result reasoningapp.RunResult `json:"result"`
 }
+type knowledgePageInput struct {
+	Server string `json:"server"`
+	After  int64  `json:"after,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
 
 func New(
 	repository repository,
@@ -293,6 +298,9 @@ func newServer(
 	if reasoningService != nil {
 		mcp.AddTool(server, &mcp.Tool{Name: "server_reason", Title: "Analyze server evidence", Description: "Assemble bounded authoritative evidence and return a validated advisory analysis. This never executes commands or actions.", Annotations: &readOnly}, svc.reasonServer)
 	}
+	mcp.AddTool(server, &mcp.Tool{Name: "server_log_evidence", Title: "Read persistent operational evidence", Description: "Read bounded, sanitized, normalized persistent log evidence for one authorized server.", Annotations: &readOnly}, svc.logEvidence)
+	mcp.AddTool(server, &mcp.Tool{Name: "server_relationships", Title: "Read infrastructure relationships", Description: "Read bounded observed and inferred relationships while preserving class and provenance.", Annotations: &readOnly}, svc.relationships)
+	mcp.AddTool(server, &mcp.Tool{Name: "discovery_schedule_get", Title: "Read recurring discovery status", Description: "Read the opt-in recurring discovery schedule and last outcome for one server.", Annotations: &readOnly}, svc.discoverySchedule)
 	svc.addResourcesAndPrompts(server)
 	if visibleActor != nil {
 		var remove []string
@@ -320,9 +328,85 @@ func newServer(
 		if !visibleActor.Can("reasoning.run") {
 			remove = append(remove, "server_reason")
 		}
+		if !visibleActor.Can("knowledge.logs.read") {
+			remove = append(remove, "server_log_evidence")
+		}
+		if !visibleActor.Can("knowledge.relationships.read") {
+			remove = append(remove, "server_relationships")
+		}
+		if !visibleActor.Can("discovery.schedule") {
+			remove = append(remove, "discovery_schedule_get")
+		}
 		server.RemoveTools(remove...)
 	}
 	return server
+}
+
+func (s *service) logEvidence(ctx context.Context, _ *mcp.CallToolRequest, input knowledgePageInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("knowledge.logs.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !actor.CanServer(server.ID) {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	repo, ok := s.store.(interface {
+		ListLogEvidence(context.Context, int64, int64, int) ([]domain.PersistentLogEvidence, bool, error)
+	})
+	if !ok {
+		return nil, nil, errors.New("persistent log intelligence unavailable")
+	}
+	items, more, err := repo.ListLogEvidence(ctx, server.ID, input.After, input.Limit)
+	return nil, map[string]any{"evidence": items, "more": more}, err
+}
+func (s *service) relationships(ctx context.Context, _ *mcp.CallToolRequest, input knowledgePageInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("knowledge.relationships.read") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !actor.CanServer(server.ID) {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	repo, ok := s.store.(interface {
+		ListRelationships(context.Context, int64, int64, int, bool) ([]domain.InfrastructureRelationship, bool, error)
+	})
+	if !ok {
+		return nil, nil, errors.New("relationships unavailable")
+	}
+	items, more, err := repo.ListRelationships(ctx, server.ID, input.After, input.Limit, false)
+	return nil, map[string]any{"relationships": items, "more": more}, err
+}
+func (s *service) discoverySchedule(ctx context.Context, _ *mcp.CallToolRequest, input knowledgePageInput) (*mcp.CallToolResult, map[string]any, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("discovery.schedule") {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !actor.CanServer(server.ID) {
+		return nil, nil, controlpolicy.ErrDenied
+	}
+	repo, ok := s.store.(interface {
+		GetDiscoverySchedule(context.Context, int64) (domain.DiscoverySchedule, error)
+	})
+	if !ok {
+		return nil, nil, errors.New("discovery scheduling unavailable")
+	}
+	v, err := repo.GetDiscoverySchedule(ctx, server.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, map[string]any{"schedule": nil}, nil
+	}
+	return nil, map[string]any{"schedule": v}, err
 }
 
 func (s *service) reasonServer(ctx context.Context, _ *mcp.CallToolRequest, input reasoningInput) (*mcp.CallToolResult, reasoningOutput, error) {
@@ -348,7 +432,7 @@ func (s *service) reasonServer(ctx context.Context, _ *mcp.CallToolRequest, inpu
 	} else {
 		s.store.AddAudit(ctx, &server.ID, "reasoning_run", "started", "bounded infrastructure reasoning started")
 	}
-	result, err := s.reasoning.Run(ctx, reasoningapp.RunRequest{ServerID: server.ID, Requester: fmt.Sprintf("%s:%d", actor.Type, actor.ID), Objective: input.Objective})
+	result, err := s.reasoning.Run(ctx, reasoningapp.RunRequest{ServerID: server.ID, Requester: fmt.Sprintf("%s:%d", actor.Type, actor.ID), Objective: input.Objective, AllowLogEvidence: actor.Can("knowledge.logs.read"), AllowRelationships: actor.Can("knowledge.relationships.read")})
 	if err != nil {
 		s.store.AddAudit(context.WithoutCancel(ctx), &server.ID, "reasoning_run", "error", "bounded infrastructure reasoning failed")
 		return nil, reasoningOutput{}, err

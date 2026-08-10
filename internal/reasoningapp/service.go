@@ -40,6 +40,8 @@ func New(contexts knowledge.ApprovedContextReader, analyzer reasoning.Analyzer, 
 type RunRequest struct {
 	ServerID             int64
 	Requester, Objective string
+	AllowLogEvidence     bool
+	AllowRelationships   bool
 }
 type RunResult struct {
 	Run      domain.ReasoningRun       `json:"run"`
@@ -58,7 +60,14 @@ func (s *Service) Run(ctx context.Context, request RunRequest) (RunResult, error
 	}
 	now := s.now()
 	request.Objective = logsafe.RedactText(request.Objective)
-	contextValue, err := s.contexts.ReadApprovedContext(ctx, knowledge.ContextRequest{ServerID: request.ServerID, Sections: []knowledge.ContextSection{knowledge.ContextSectionIdentity, knowledge.ContextSectionFacts, knowledge.ContextSectionMonitoring, knowledge.ContextSectionAlerts, knowledge.ContextSectionFindings, knowledge.ContextSectionRelationships, knowledge.ContextSectionLogs, knowledge.ContextSectionIncidents}, AsOf: now})
+	sections := []knowledge.ContextSection{knowledge.ContextSectionIdentity, knowledge.ContextSectionFacts, knowledge.ContextSectionMonitoring, knowledge.ContextSectionAlerts, knowledge.ContextSectionFindings, knowledge.ContextSectionIncidents}
+	if request.AllowRelationships {
+		sections = append(sections, knowledge.ContextSectionRelationships)
+	}
+	if request.AllowLogEvidence {
+		sections = append(sections, knowledge.ContextSectionLogs)
+	}
+	contextValue, err := s.contexts.ReadApprovedContext(ctx, knowledge.ContextRequest{ServerID: request.ServerID, Sections: sections, AsOf: now})
 	if err != nil {
 		return RunResult{}, fmt.Errorf("assemble reasoning context: %w", err)
 	}
@@ -204,7 +213,11 @@ func validateReferences(ctx knowledge.InfrastructureContext, result reasoning.An
 	for _, value := range ctx.Findings {
 		known[fmt.Sprintf("finding:%d", value.ID)] = "finding"
 	}
+	for _, value := range ctx.Logs {
+		known[value.Reference] = "log"
+	}
 	for _, value := range ctx.Relationships {
+		known[fmt.Sprintf("relationship:%d", value.ID)] = "relationship"
 		resources[value.Target.Kind+"\x00"+value.Target.Identifier] = true
 	}
 	for _, cause := range result.ProbableCauses {

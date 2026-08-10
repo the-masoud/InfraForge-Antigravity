@@ -21,6 +21,10 @@ func (s *Server) discoverServer(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if actor, exists := identity.ActorFromContext(r.Context()); exists && !actor.CanServer(id) {
+		writeAPIError(w, http.StatusForbidden, "server_scope_denied", "server is outside the authenticated scope")
+		return
+	}
 	if s.discovery == nil || s.policy == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "discovery_unavailable", "discovery service is unavailable")
 		return
@@ -73,6 +77,10 @@ func (s *Server) serverIntelligence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if actor, exists := identity.ActorFromContext(r.Context()); exists && !actor.CanServer(id) {
+		writeAPIError(w, http.StatusForbidden, "server_scope_denied", "server is outside the authenticated scope")
+		return
+	}
 	repository, available := s.store.(interface {
 		ServerIntelligence(context.Context, int64, int) (domain.ServerIntelligence, error)
 	})
@@ -85,6 +93,17 @@ func (s *Server) serverIntelligence(w http.ResponseWriter, r *http.Request) {
 		s.storeError(w, err)
 		return
 	}
+	if actor, exists := identity.ActorFromContext(r.Context()); exists {
+		if !actor.Can("knowledge.logs.read") {
+			value.LogEvidence = nil
+		}
+		if !actor.Can("knowledge.relationships.read") {
+			value.Relationships = nil
+		}
+		if !actor.Can("discovery.schedule") {
+			value.DiscoverySchedule = nil
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"intelligence": value})
 }
 
@@ -94,6 +113,10 @@ func (s *Server) serverInventory(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := parseID(w, r)
 	if !ok {
+		return
+	}
+	if actor, exists := identity.ActorFromContext(r.Context()); exists && !actor.CanServer(id) {
+		writeAPIError(w, http.StatusForbidden, "server_scope_denied", "server is outside the authenticated scope")
 		return
 	}
 	var scope domain.DiscoveryCapability

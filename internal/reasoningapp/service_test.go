@@ -25,6 +25,19 @@ type fakeAnalyzer struct {
 	err    error
 }
 
+func TestPhase6EvidenceReferencesAreBoundToApprovedContext(t *testing.T) {
+	now := time.Now().UTC()
+	ctx := knowledge.InfrastructureContext{Server: knowledge.ServerIdentity{ID: 1, Name: "server"}, Logs: []domain.LogEvidence{{Source: domain.LogSourceSystem, Severity: domain.LogSeverityError, Message: "safe", Reference: "log:9", ObservedAt: now}}, Relationships: []knowledge.InfrastructureRelationship{{ID: 7, ServerID: 1, Class: domain.RelationshipObserved, Source: knowledge.InfrastructureResource{Kind: "server", Identifier: "1"}, Type: knowledge.RelationshipRunsService, Target: knowledge.InfrastructureResource{Kind: "service", Identifier: "nginx.service"}, Provenance: domain.DiscoverySourceLinuxSSH, ObservedAt: now, State: domain.KnowledgeCurrent}}, AssembledAt: now}
+	result := reasoning.AnalysisResult{ProbableCauses: []reasoning.ProbableCause{{Evidence: []domain.EvidenceReference{{Kind: "log", Reference: "log:9"}, {Kind: "relationship", Reference: "relationship:7"}}}}}
+	if err := validateReferences(ctx, result); err != nil {
+		t.Fatal(err)
+	}
+	result.ProbableCauses[0].Evidence[0].Reference = "log:10"
+	if err := validateReferences(ctx, result); err == nil {
+		t.Fatal("unknown Phase 6 evidence reference accepted")
+	}
+}
+
 func (f fakeAnalyzer) Analyze(context.Context, reasoning.AnalysisRequest) (reasoning.AnalysisResult, error) {
 	return f.result, f.err
 }

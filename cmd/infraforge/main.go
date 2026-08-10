@@ -417,7 +417,16 @@ func runHTTP(args []string) error {
 			return fmt.Errorf("import legacy MCP token: %w", err)
 		}
 	}
+	allowedNetworks, err := config.ParseAllowedNetworks(cfg.AllowedNetworks)
+	if err != nil {
+		return err
+	}
+	discoveryService, err := discoveryapp.New(repository, sshManager, time.Now)
+	if err != nil {
+		return fmt.Errorf("initialize discovery service: %w", err)
+	}
 	scheduler := jobs.New(repository, sshManager, logger)
+	scheduler.ConfigureDiscovery(discoveryService, policyService, allowedNetworks, 2)
 	if err := scheduler.Start(ctx); err != nil {
 		return fmt.Errorf("start scheduler: %w", err)
 	}
@@ -446,14 +455,6 @@ func runHTTP(args []string) error {
 	})
 
 	adminToken, mcpToken := accessTokens(cfg)
-	allowedNetworks, err := config.ParseAllowedNetworks(cfg.AllowedNetworks)
-	if err != nil {
-		return err
-	}
-	discoveryService, err := discoveryapp.New(repository, sshManager, time.Now)
-	if err != nil {
-		return fmt.Errorf("initialize discovery service: %w", err)
-	}
 	web := webui.NewSecure(repository, sshManager, version, webui.SecurityOptions{
 		AdminToken: adminToken, MCPToken: mcpToken, AllowedNetworks: allowedNetworks,
 		Identity: identityService, SecureCookie: cfg.Mode == config.ModeProduction || cfg.TLSCertFile != "",

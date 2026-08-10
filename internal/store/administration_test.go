@@ -166,7 +166,7 @@ func TestPhase4MigrationUpgradesVersion9(t *testing.T) {
 		t.Fatalf("name=%q err=%v", name, err)
 	}
 	var version int
-	if err := repository.db.QueryRowContext(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 11 {
+	if err := repository.db.QueryRowContext(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	var integrity string

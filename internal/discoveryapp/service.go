@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/infraforge/infraforge/internal/discovery/linux/sshtransport"
@@ -31,6 +32,8 @@ type Service struct {
 	repository Repository
 	clock      func() time.Time
 	run        func(context.Context, sshtransport.Target, sshtransport.Credential) (linuxrun.Result, error)
+	mu         sync.Mutex
+	running    map[int64]struct{}
 }
 
 type Result struct {
@@ -51,7 +54,7 @@ func New(repository Repository, manager *sshx.Manager, clock func() time.Time) (
 	if clock == nil {
 		clock = time.Now
 	}
-	service := &Service{repository: repository, clock: clock}
+	service := &Service{repository: repository, clock: clock, running: make(map[int64]struct{})}
 	service.run = func(ctx context.Context, target sshtransport.Target, credential sshtransport.Credential) (linuxrun.Result, error) {
 		connector, err := sshtransport.NewConnector(manager, fixedCredential{credential}, 15*time.Second)
 		if err != nil {
@@ -75,6 +78,14 @@ func (p fixedCredential) Resolve(context.Context, sshtransport.Target) (sshtrans
 }
 
 func (s *Service) DiscoverServer(ctx context.Context, serverID int64, networks []netip.Prefix) (Result, error) {
+	s.mu.Lock()
+	if _, exists := s.running[serverID]; exists {
+		s.mu.Unlock()
+		return Result{}, store.ErrConflict
+	}
+	s.running[serverID] = struct{}{}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.running, serverID); s.mu.Unlock() }()
 	started := s.clock().UTC()
 	run := domain.DiscoveryRun{ServerID: serverID, Source: domain.DiscoverySourceLinuxSSH, StartedAt: started, OverallOutcome: "running", SystemOutcome: domain.DiscoveryStateUnavailable, HardwareOutcome: domain.DiscoveryStateUnavailable, ServicesOutcome: domain.DiscoveryStateUnavailable, PackagesOutcome: domain.DiscoveryStateUnavailable, RuntimeOutcome: "provided_by_observability", LogsOutcome: "provided_by_observability"}
 	created, err := s.repository.CreateDiscoveryRun(ctx, run)
@@ -131,6 +142,13 @@ func (s *Service) DiscoverServer(ctx context.Context, serverID int64, networks [
 		result.ServicesAdded = len(plan.Added())
 		result.ServicesUpdated = len(plan.Updated())
 		result.ServicesRemoved = len(plan.Removed())
+		if reconciler, ok := s.repository.(interface {
+			ReconcileObservedRelationships(context.Context, int64, string, time.Time, bool, []domain.InfrastructureRelationship) error
+		}); ok {
+			if err := reconciler.ReconcileObservedRelationships(ctx, serverID, "linux_ssh:services", discovered.Services.CollectedAt(), true, relationshipsForSnapshot(discovered.Services)); err != nil {
+				return finishFailure("service_relationship_persistence_failed", errors.New("service relationship persistence failed"))
+			}
+		}
 		available++
 	} else {
 		failed++
@@ -143,6 +161,13 @@ func (s *Service) DiscoverServer(ctx context.Context, serverID int64, networks [
 		result.PackagesAdded = len(plan.Added())
 		result.PackagesUpdated = len(plan.Updated())
 		result.PackagesRemoved = len(plan.Removed())
+		if reconciler, ok := s.repository.(interface {
+			ReconcileObservedRelationships(context.Context, int64, string, time.Time, bool, []domain.InfrastructureRelationship) error
+		}); ok {
+			if err := reconciler.ReconcileObservedRelationships(ctx, serverID, "linux_ssh:packages", discovered.Packages.CollectedAt(), true, relationshipsForSnapshot(discovered.Packages)); err != nil {
+				return finishFailure("package_relationship_persistence_failed", errors.New("package relationship persistence failed"))
+			}
+		}
 		available++
 	} else {
 		failed++
@@ -174,6 +199,19 @@ func (s *Service) DiscoverServer(ctx context.Context, serverID int64, networks [
 	}
 	_ = s.repository.ReplaceFindings(ctx, serverID, findings)
 	return result, nil
+}
+
+func relationshipsForSnapshot(snapshot inventory.Snapshot) []domain.InfrastructureRelationship {
+	typeName, producer := "contains_package", "linux_ssh:packages"
+	targetKind := "package"
+	if snapshot.Scope() == domain.DiscoveryCapabilityServices {
+		typeName, producer, targetKind = "runs_service", "linux_ssh:services", "service"
+	}
+	result := make([]domain.InfrastructureRelationship, 0, len(snapshot.Items()))
+	for _, item := range snapshot.Items() {
+		result = append(result, domain.InfrastructureRelationship{ServerID: snapshot.ServerID(), StableKey: domain.RelationshipStableKey(snapshot.ServerID(), domain.RelationshipObserved, "server", fmt.Sprint(snapshot.ServerID()), typeName, targetKind, item.Identity(), producer), Class: domain.RelationshipObserved, SourceKind: "server", SourceIdentifier: fmt.Sprint(snapshot.ServerID()), Type: typeName, TargetKind: targetKind, TargetIdentifier: item.Identity(), Producer: producer, Provenance: string(snapshot.Producer().Source()), Evidence: []domain.EvidenceReference{{Kind: "inventory", Reference: string(snapshot.Scope()) + ":" + item.Identity(), Summary: "authoritative current inventory"}}, ObservedAt: snapshot.CollectedAt(), State: domain.KnowledgeCurrent})
+	}
+	return result
 }
 
 func capabilityState(result domain.DiscoveryResult, capability domain.DiscoveryCapability) domain.DiscoveryCapabilityState {
