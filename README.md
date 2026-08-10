@@ -1779,7 +1779,7 @@ Phase 6 adds `knowledge.logs.read`, `knowledge.relationships.read`, and
 surfaces. Runtime controlled remediation, action authorization/execution,
 rollback, and autonomous mutation are explicitly Phase 7 and remain inactive.
 
-See [Phase 6 continuous knowledge](docs/phase6-continuous-knowledge.md).
+See [Phase 6 continuous knowledge](docs/phase6-continuous-knowledge.md) and [Phase 7 controlled actions specification](docs/phase7-controlled-actions.md).
 
 ## 31. Rules for future contributors and AI agents
 
