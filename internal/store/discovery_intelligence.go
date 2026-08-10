@@ -242,3 +242,31 @@ func (s *Store) ServerIntelligence(ctx context.Context, serverID int64, inventor
 	}
 	return domain.ServerIntelligence{Server: server, Facts: facts, Services: services, Packages: packages, LatestRun: run, Findings: findings, GeneratedAt: time.Now().UTC()}, nil
 }
+
+func (s *Store) ServerReasoningIntelligence(ctx context.Context, serverID int64, factLimit, inventoryLimit int) (domain.ServerIntelligence, bool, error) {
+	server, err := s.GetServer(ctx, serverID)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	facts, more, err := s.ListServerFactsBounded(ctx, serverID, factLimit)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	services, _, err := s.ListInventory(ctx, serverID, domain.DiscoveryCapabilityServices, 0, inventoryLimit)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	packages, _, err := s.ListInventory(ctx, serverID, domain.DiscoveryCapabilityInstalledPackages, 0, inventoryLimit)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	run, err := s.LatestDiscoveryRun(ctx, serverID)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	findings, err := s.ListFindings(ctx, serverID, 50)
+	if err != nil {
+		return domain.ServerIntelligence{}, false, err
+	}
+	return domain.ServerIntelligence{Server: server, Facts: facts, Services: services, Packages: packages, LatestRun: run, Findings: findings, GeneratedAt: time.Now().UTC()}, more, nil
+}

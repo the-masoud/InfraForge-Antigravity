@@ -117,6 +117,33 @@ func (s *Store) ListServerFacts(ctx context.Context, serverID int64) ([]domain.S
 	return facts, rows.Err()
 }
 
+func (s *Store) ListServerFactsBounded(ctx context.Context, serverID int64, limit int) ([]domain.ServerFact, bool, error) {
+	if serverID < 1 || limit < 1 || limit > 500 {
+		return nil, false, errors.New("bounded server fact query is invalid")
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+serverFactColumns+` FROM server_facts WHERE server_id=? ORDER BY category,name,id LIMIT ?`, serverID, limit+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("list bounded server facts: %w", err)
+	}
+	defer rows.Close()
+	facts := make([]domain.ServerFact, 0, limit+1)
+	for rows.Next() {
+		fact, scanErr := scanServerFact(rows)
+		if scanErr != nil {
+			return nil, false, scanErr
+		}
+		facts = append(facts, fact)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	more := len(facts) > limit
+	if more {
+		facts = facts[:limit]
+	}
+	return facts, more, nil
+}
+
 // FindServersByFact returns the server IDs that currently expose a category/name fact.
 // It deliberately does not inspect or coerce the fact value.
 func (s *Store) FindServersByFact(ctx context.Context, category, name string, limit int) ([]int64, error) {

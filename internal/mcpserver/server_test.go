@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/infraforge/infraforge/internal/domain"
+	"github.com/infraforge/infraforge/internal/identity"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/reasoningapp"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -16,6 +18,14 @@ type fakeRepository struct{}
 
 func (fakeRepository) ListServers(context.Context) ([]domain.Server, error) {
 	return []domain.Server{{ID: 1, Name: "test", Enabled: true}}, nil
+}
+
+func TestReasoningToolRepeatsPermissionCheck(t *testing.T) {
+	svc := &service{store: fakeRepository{}, reasoning: &reasoningapp.Service{}}
+	ctx := identity.WithActor(context.Background(), domain.Actor{Type: "token", ID: 1, Permissions: map[string]bool{"servers.read": true}})
+	if _, _, err := svc.reasonServer(ctx, nil, reasoningInput{Server: "test", Objective: "diagnose"}); !errors.Is(err, controlpolicy.ErrDenied) {
+		t.Fatalf("err=%v", err)
+	}
 }
 func (fakeRepository) GetServer(context.Context, int64) (domain.Server, error) {
 	return domain.Server{ID: 1, Name: "test", Enabled: true}, nil
@@ -41,7 +51,7 @@ func TestDisabledServerCannotReachRemoteMCPAuthorization(t *testing.T) {
 
 func TestToolCatalogAndAnnotations(t *testing.T) {
 	ctx := context.Background()
-	server := New(fakeRepository{}, sshx.New(nil), "test", slog.Default())
+	server := NewForActorWithReasoning(fakeRepository{}, sshx.New(nil), "test", slog.Default(), nil, &reasoningapp.Service{}, domain.Actor{Type: "user", ID: 1, Permissions: map[string]bool{"*": true}, MFAVerified: true})
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 
@@ -60,8 +70,8 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 16 {
-		t.Fatalf("got %d tools, want 16", len(result.Tools))
+	if len(result.Tools) != 17 {
+		t.Fatalf("got %d tools, want 17", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range result.Tools {
@@ -72,6 +82,7 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 		"server_read_file", "server_list_directory", "server_write_file",
 		"server_run", "monitors_list", "monitor_get", "jobs_list", "job_submit",
 		"job_status", "job_cancel", "approvals_list", "approval_status",
+		"server_reason",
 	} {
 		if tools[name] == nil {
 			t.Errorf("missing tool %q", name)

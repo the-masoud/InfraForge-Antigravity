@@ -27,40 +27,55 @@ const (
 )
 
 type Config struct {
-	Mode                string
-	ConfigFile          string
-	DataDir             string
-	Listen              string
-	ExternalURL         string
-	LogLevel            string
-	LogFormat           string
-	TLSCertFile         string
-	TLSKeyFile          string
-	AllowedNetworks     string
-	DatabaseBusyTimeout time.Duration
-	ShutdownTimeout     time.Duration
-	MetricsInterval     time.Duration
-	MigrationMode       string
-	MasterKeyPresent    bool
-	AdminTokenPresent   bool
-	MCPTokenPresent     bool
-	LegacyTokenPresent  bool
+	Mode                    string
+	ConfigFile              string
+	DataDir                 string
+	Listen                  string
+	ExternalURL             string
+	LogLevel                string
+	LogFormat               string
+	TLSCertFile             string
+	TLSKeyFile              string
+	AllowedNetworks         string
+	DatabaseBusyTimeout     time.Duration
+	ShutdownTimeout         time.Duration
+	MetricsInterval         time.Duration
+	MigrationMode           string
+	ReasoningProvider       string
+	ReasoningEndpoint       string
+	ReasoningModel          string
+	ReasoningTimeout        time.Duration
+	ReasoningMaxOutputBytes int
+	ReasoningMaxConcurrency int
+	ReasoningMaxTokens      int
+	ReasoningAPIKeyPresent  bool
+	MasterKeyPresent        bool
+	AdminTokenPresent       bool
+	MCPTokenPresent         bool
+	LegacyTokenPresent      bool
 }
 
 type fileConfig struct {
-	Mode                string `toml:"mode"`
-	DataDir             string `toml:"data_dir"`
-	Listen              string `toml:"listen"`
-	ExternalURL         string `toml:"external_url"`
-	LogLevel            string `toml:"log_level"`
-	LogFormat           string `toml:"log_format"`
-	TLSCertFile         string `toml:"tls_cert_file"`
-	TLSKeyFile          string `toml:"tls_key_file"`
-	AllowedNetworks     string `toml:"allowed_networks"`
-	DatabaseBusyTimeout string `toml:"database_busy_timeout"`
-	ShutdownTimeout     string `toml:"shutdown_timeout"`
-	MetricsInterval     string `toml:"metrics_interval"`
-	MigrationMode       string `toml:"migration_mode"`
+	Mode                    string `toml:"mode"`
+	DataDir                 string `toml:"data_dir"`
+	Listen                  string `toml:"listen"`
+	ExternalURL             string `toml:"external_url"`
+	LogLevel                string `toml:"log_level"`
+	LogFormat               string `toml:"log_format"`
+	TLSCertFile             string `toml:"tls_cert_file"`
+	TLSKeyFile              string `toml:"tls_key_file"`
+	AllowedNetworks         string `toml:"allowed_networks"`
+	DatabaseBusyTimeout     string `toml:"database_busy_timeout"`
+	ShutdownTimeout         string `toml:"shutdown_timeout"`
+	MetricsInterval         string `toml:"metrics_interval"`
+	MigrationMode           string `toml:"migration_mode"`
+	ReasoningProvider       string `toml:"reasoning_provider"`
+	ReasoningEndpoint       string `toml:"reasoning_endpoint"`
+	ReasoningModel          string `toml:"reasoning_model"`
+	ReasoningTimeout        string `toml:"reasoning_timeout"`
+	ReasoningMaxOutputBytes int    `toml:"reasoning_max_output_bytes"`
+	ReasoningMaxConcurrency int    `toml:"reasoning_max_concurrency"`
+	ReasoningMaxTokens      int    `toml:"reasoning_max_tokens"`
 }
 
 type selectors struct {
@@ -72,18 +87,22 @@ type selectors struct {
 func Defaults() Config {
 	dataDir := defaultDataDir()
 	return Config{
-		Mode:                ModeDevelopment,
-		ConfigFile:          filepath.Join(dataDir, "config.toml"),
-		DataDir:             dataDir,
-		Listen:              "127.0.0.1:8741",
-		ExternalURL:         "http://127.0.0.1:8741",
-		LogLevel:            "info",
-		LogFormat:           "text",
-		AllowedNetworks:     "127.0.0.0/8,::1/128",
-		DatabaseBusyTimeout: 5 * time.Second,
-		ShutdownTimeout:     10 * time.Second,
-		MetricsInterval:     60 * time.Second,
-		MigrationMode:       MigrationAuto,
+		Mode:                    ModeDevelopment,
+		ConfigFile:              filepath.Join(dataDir, "config.toml"),
+		DataDir:                 dataDir,
+		Listen:                  "127.0.0.1:8741",
+		ExternalURL:             "http://127.0.0.1:8741",
+		LogLevel:                "info",
+		LogFormat:               "text",
+		AllowedNetworks:         "127.0.0.0/8,::1/128",
+		DatabaseBusyTimeout:     5 * time.Second,
+		ShutdownTimeout:         10 * time.Second,
+		MetricsInterval:         60 * time.Second,
+		MigrationMode:           MigrationAuto,
+		ReasoningTimeout:        45 * time.Second,
+		ReasoningMaxOutputBytes: 64 * 1024,
+		ReasoningMaxConcurrency: 2,
+		ReasoningMaxTokens:      2048,
 	}
 }
 
@@ -125,6 +144,7 @@ func Load(args []string) (Config, error) {
 	cfg.AdminTokenPresent = strings.TrimSpace(os.Getenv("INFRAFORGE_ADMIN_TOKEN")) != ""
 	cfg.MCPTokenPresent = strings.TrimSpace(os.Getenv("INFRAFORGE_MCP_TOKEN")) != ""
 	cfg.LegacyTokenPresent = strings.TrimSpace(os.Getenv("INFRAFORGE_API_TOKEN")) != ""
+	cfg.ReasoningAPIKeyPresent = strings.TrimSpace(os.Getenv("INFRAFORGE_REASONING_API_KEY")) != ""
 	if err := normalize(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -157,6 +177,23 @@ func Validate(cfg Config) error {
 	}
 	if cfg.MetricsInterval < 10*time.Second || cfg.MetricsInterval > 24*time.Hour {
 		return errors.New("metrics_interval must be between 10s and 24h")
+	}
+	if cfg.ReasoningProvider != "" && cfg.ReasoningProvider != "openai_compatible" {
+		return errors.New("reasoning_provider must be empty or openai_compatible")
+	}
+	if cfg.ReasoningProvider != "" {
+		if cfg.ReasoningEndpoint == "" || cfg.ReasoningModel == "" || !cfg.ReasoningAPIKeyPresent {
+			return errors.New("configured reasoning provider requires endpoint, model, and INFRAFORGE_REASONING_API_KEY")
+		}
+		if cfg.ReasoningTimeout < time.Second || cfg.ReasoningTimeout > 2*time.Minute || cfg.ReasoningMaxOutputBytes < 1024 || cfg.ReasoningMaxOutputBytes > 65536 || cfg.ReasoningMaxConcurrency < 1 || cfg.ReasoningMaxConcurrency > 16 || cfg.ReasoningMaxTokens < 128 || cfg.ReasoningMaxTokens > 8192 {
+			return errors.New("reasoning provider bounds are invalid")
+		}
+		endpoint, err := url.Parse(cfg.ReasoningEndpoint)
+		if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || net.ParseIP(endpoint.Hostname()) != nil {
+			return errors.New("reasoning_endpoint must be an absolute public-hostname HTTPS URL without credentials, query, or fragment")
+		}
+	} else if cfg.ReasoningEndpoint != "" || cfg.ReasoningModel != "" || cfg.ReasoningAPIKeyPresent {
+		return errors.New("reasoning provider settings require reasoning_provider")
 	}
 	host, port, err := net.SplitHostPort(cfg.Listen)
 	if err != nil || port == "" {
@@ -273,6 +310,14 @@ database_busy_timeout = %q
 shutdown_timeout = %q
 metrics_interval = %q
 migration_mode = %q
+reasoning_provider = %q
+reasoning_endpoint = %q
+reasoning_model = %q
+reasoning_timeout = %q
+reasoning_max_output_bytes = %d
+reasoning_max_concurrency = %d
+reasoning_max_tokens = %d
+reasoning_api_key = %q
 master_key = %q
 admin_token = %q
 mcp_token = %q
@@ -280,7 +325,10 @@ mcp_token = %q
 		cfg.Mode, cfg.ConfigFile, cfg.DataDir, cfg.Listen, cfg.ExternalURL,
 		cfg.LogLevel, cfg.LogFormat, cfg.TLSCertFile, cfg.TLSKeyFile,
 		cfg.AllowedNetworks, cfg.DatabaseBusyTimeout.String(), cfg.ShutdownTimeout.String(), cfg.MetricsInterval.String(),
-		cfg.MigrationMode, masterKey, adminToken, mcpToken)
+		cfg.MigrationMode, cfg.ReasoningProvider, cfg.ReasoningEndpoint, cfg.ReasoningModel,
+		cfg.ReasoningTimeout.String(), cfg.ReasoningMaxOutputBytes, cfg.ReasoningMaxConcurrency,
+		cfg.ReasoningMaxTokens, map[bool]string{true: "[REDACTED]", false: "not configured"}[cfg.ReasoningAPIKeyPresent],
+		masterKey, adminToken, mcpToken)
 }
 
 func applyFile(cfg *Config, path string, explicit bool, externalSpecified *bool) error {
@@ -330,6 +378,30 @@ func applyFile(cfg *Config, path string, explicit bool, externalSpecified *bool)
 	if metadata.IsDefined("migration_mode") {
 		cfg.MigrationMode = strings.TrimSpace(file.MigrationMode)
 	}
+	if metadata.IsDefined("reasoning_provider") {
+		cfg.ReasoningProvider = strings.TrimSpace(file.ReasoningProvider)
+	}
+	if metadata.IsDefined("reasoning_endpoint") {
+		cfg.ReasoningEndpoint = strings.TrimSpace(file.ReasoningEndpoint)
+	}
+	if metadata.IsDefined("reasoning_model") {
+		cfg.ReasoningModel = strings.TrimSpace(file.ReasoningModel)
+	}
+	if metadata.IsDefined("reasoning_max_output_bytes") {
+		cfg.ReasoningMaxOutputBytes = file.ReasoningMaxOutputBytes
+	}
+	if metadata.IsDefined("reasoning_max_concurrency") {
+		cfg.ReasoningMaxConcurrency = file.ReasoningMaxConcurrency
+	}
+	if metadata.IsDefined("reasoning_max_tokens") {
+		cfg.ReasoningMaxTokens = file.ReasoningMaxTokens
+	}
+	if metadata.IsDefined("reasoning_timeout") {
+		cfg.ReasoningTimeout, err = parseDuration("reasoning_timeout", file.ReasoningTimeout)
+		if err != nil {
+			return err
+		}
+	}
 	if metadata.IsDefined("database_busy_timeout") {
 		cfg.DatabaseBusyTimeout, err = parseDuration("database_busy_timeout", file.DatabaseBusyTimeout)
 		if err != nil {
@@ -370,6 +442,25 @@ func applyEnvironment(cfg *Config, externalSpecified *bool) error {
 	setString("INFRAFORGE_TLS_KEY_FILE", &cfg.TLSKeyFile)
 	setString("INFRAFORGE_ALLOWED_NETWORKS", &cfg.AllowedNetworks)
 	setString("INFRAFORGE_MIGRATION_MODE", &cfg.MigrationMode)
+	setString("INFRAFORGE_REASONING_PROVIDER", &cfg.ReasoningProvider)
+	setString("INFRAFORGE_REASONING_ENDPOINT", &cfg.ReasoningEndpoint)
+	setString("INFRAFORGE_REASONING_MODEL", &cfg.ReasoningModel)
+	if value := strings.TrimSpace(os.Getenv("INFRAFORGE_REASONING_TIMEOUT")); value != "" {
+		duration, err := parseDuration("INFRAFORGE_REASONING_TIMEOUT", value)
+		if err != nil {
+			return err
+		}
+		cfg.ReasoningTimeout = duration
+	}
+	for name, target := range map[string]*int{"INFRAFORGE_REASONING_MAX_OUTPUT_BYTES": &cfg.ReasoningMaxOutputBytes, "INFRAFORGE_REASONING_MAX_CONCURRENCY": &cfg.ReasoningMaxConcurrency, "INFRAFORGE_REASONING_MAX_TOKENS": &cfg.ReasoningMaxTokens} {
+		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+			parsed, err := strconv.Atoi(value)
+			if err != nil {
+				return fmt.Errorf("%s must be an integer", name)
+			}
+			*target = parsed
+		}
+	}
 	if value := strings.TrimSpace(os.Getenv("INFRAFORGE_DATABASE_BUSY_TIMEOUT")); value != "" {
 		duration, err := parseDuration("INFRAFORGE_DATABASE_BUSY_TIMEOUT", value)
 		if err != nil {
@@ -411,6 +502,13 @@ func applyFlags(cfg *Config, args []string, externalSpecified *bool) error {
 	flags.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "graceful shutdown timeout")
 	flags.DurationVar(&cfg.MetricsInterval, "metrics-interval", cfg.MetricsInterval, "background metrics collection interval")
 	flags.StringVar(&cfg.MigrationMode, "migration-mode", cfg.MigrationMode, "auto or manual")
+	flags.StringVar(&cfg.ReasoningProvider, "reasoning-provider", cfg.ReasoningProvider, "empty or openai_compatible")
+	flags.StringVar(&cfg.ReasoningEndpoint, "reasoning-endpoint", cfg.ReasoningEndpoint, "HTTPS reasoning provider endpoint")
+	flags.StringVar(&cfg.ReasoningModel, "reasoning-model", cfg.ReasoningModel, "reasoning provider model")
+	flags.DurationVar(&cfg.ReasoningTimeout, "reasoning-timeout", cfg.ReasoningTimeout, "reasoning provider request timeout")
+	flags.IntVar(&cfg.ReasoningMaxOutputBytes, "reasoning-max-output-bytes", cfg.ReasoningMaxOutputBytes, "maximum provider response bytes")
+	flags.IntVar(&cfg.ReasoningMaxConcurrency, "reasoning-max-concurrency", cfg.ReasoningMaxConcurrency, "maximum concurrent provider calls")
+	flags.IntVar(&cfg.ReasoningMaxTokens, "reasoning-max-tokens", cfg.ReasoningMaxTokens, "maximum provider output tokens")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -479,6 +577,9 @@ func normalize(cfg *Config) error {
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 	cfg.LogFormat = strings.ToLower(strings.TrimSpace(cfg.LogFormat))
 	cfg.MigrationMode = strings.ToLower(strings.TrimSpace(cfg.MigrationMode))
+	cfg.ReasoningProvider = strings.ToLower(strings.TrimSpace(cfg.ReasoningProvider))
+	cfg.ReasoningEndpoint = strings.TrimSpace(cfg.ReasoningEndpoint)
+	cfg.ReasoningModel = strings.TrimSpace(cfg.ReasoningModel)
 	prefixes, err := ParseAllowedNetworks(cfg.AllowedNetworks)
 	if err != nil {
 		return err

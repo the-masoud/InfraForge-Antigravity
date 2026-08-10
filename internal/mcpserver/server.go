@@ -13,6 +13,7 @@ import (
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/reasoningapp"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,9 +30,10 @@ type repository interface {
 }
 
 type service struct {
-	store  repository
-	ssh    *sshx.Manager
-	policy *controlpolicy.Service
+	store     repository
+	ssh       *sshx.Manager
+	policy    *controlpolicy.Service
+	reasoning *reasoningapp.Service
 }
 
 type serverRefInput struct {
@@ -152,6 +154,14 @@ type approvalIDInput struct {
 	ApprovalID int64 `json:"approval_id"`
 }
 
+type reasoningInput struct {
+	Server    string `json:"server"`
+	Objective string `json:"objective"`
+}
+type reasoningOutput struct {
+	Result reasoningapp.RunResult `json:"result"`
+}
+
 func New(
 	repository repository,
 	sshManager *sshx.Manager,
@@ -159,7 +169,7 @@ func New(
 	logger *slog.Logger,
 	policies ...*controlpolicy.Service,
 ) *mcp.Server {
-	return newServer(repository, sshManager, version, logger, nil, policies...)
+	return newServer(repository, sshManager, version, logger, nil, nil, policies...)
 }
 
 func NewForActor(
@@ -170,7 +180,11 @@ func NewForActor(
 	policyService *controlpolicy.Service,
 	actor domain.Actor,
 ) *mcp.Server {
-	return newServer(repository, sshManager, version, logger, &actor, policyService)
+	return newServer(repository, sshManager, version, logger, &actor, nil, policyService)
+}
+
+func NewForActorWithReasoning(repository repository, sshManager *sshx.Manager, version string, logger *slog.Logger, policyService *controlpolicy.Service, reasoningService *reasoningapp.Service, actor domain.Actor) *mcp.Server {
+	return newServer(repository, sshManager, version, logger, &actor, reasoningService, policyService)
 }
 
 func newServer(
@@ -179,9 +193,10 @@ func newServer(
 	version string,
 	logger *slog.Logger,
 	visibleActor *domain.Actor,
+	reasoningService *reasoningapp.Service,
 	policies ...*controlpolicy.Service,
 ) *mcp.Server {
-	svc := &service{store: repository, ssh: sshManager}
+	svc := &service{store: repository, ssh: sshManager, reasoning: reasoningService}
 	if len(policies) > 0 {
 		svc.policy = policies[0]
 	}
@@ -275,6 +290,9 @@ func newServer(
 		Description: "Get immutable payload binding and current approval status.",
 		Annotations: &readOnly,
 	}, svc.approvalStatus)
+	if reasoningService != nil {
+		mcp.AddTool(server, &mcp.Tool{Name: "server_reason", Title: "Analyze server evidence", Description: "Assemble bounded authoritative evidence and return a validated advisory analysis. This never executes commands or actions.", Annotations: &readOnly}, svc.reasonServer)
+	}
 	svc.addResourcesAndPrompts(server)
 	if visibleActor != nil {
 		var remove []string
@@ -299,9 +317,44 @@ func newServer(
 		if !visibleActor.Can("operations.write") && !visibleActor.Can("operations.approve") {
 			remove = append(remove, "approvals_list", "approval_status")
 		}
+		if !visibleActor.Can("reasoning.run") {
+			remove = append(remove, "server_reason")
+		}
 		server.RemoveTools(remove...)
 	}
 	return server
+}
+
+func (s *service) reasonServer(ctx context.Context, _ *mcp.CallToolRequest, input reasoningInput) (*mcp.CallToolResult, reasoningOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("reasoning.run") || s.reasoning == nil {
+		return nil, reasoningOutput{}, controlpolicy.ErrDenied
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, reasoningOutput{}, err
+	}
+	if !actor.CanServer(server.ID) {
+		return nil, reasoningOutput{}, controlpolicy.ErrDenied
+	}
+	if writer, ok := s.store.(interface {
+		WriteAudit(context.Context, domain.AuditEvent) error
+	}); ok {
+		actorID := actor.ID
+		event := domain.AuditEvent{ServerID: &server.ID, Action: "reasoning_run", Status: "started", Summary: "bounded infrastructure reasoning started", ActorType: actor.Type, ActorID: &actorID, RequestID: actor.RequestID, SourceIP: actor.SourceIP, Outcome: "started"}
+		if err := writer.WriteAudit(ctx, event); err != nil {
+			return nil, reasoningOutput{}, errors.New("reasoning was not started because audit recording failed")
+		}
+	} else {
+		s.store.AddAudit(ctx, &server.ID, "reasoning_run", "started", "bounded infrastructure reasoning started")
+	}
+	result, err := s.reasoning.Run(ctx, reasoningapp.RunRequest{ServerID: server.ID, Requester: fmt.Sprintf("%s:%d", actor.Type, actor.ID), Objective: input.Objective})
+	if err != nil {
+		s.store.AddAudit(context.WithoutCancel(ctx), &server.ID, "reasoning_run", "error", "bounded infrastructure reasoning failed")
+		return nil, reasoningOutput{}, err
+	}
+	s.store.AddAudit(ctx, &server.ID, "reasoning_run", "success", "bounded infrastructure reasoning completed")
+	return nil, reasoningOutput{Result: result}, nil
 }
 
 func (s *service) listServers(ctx context.Context, _ *mcp.CallToolRequest, input listServersInput) (*mcp.CallToolResult, listServersOutput, error) {

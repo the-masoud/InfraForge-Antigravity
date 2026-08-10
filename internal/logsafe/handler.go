@@ -8,7 +8,7 @@ import (
 )
 
 var bearerPattern = regexp.MustCompile(`(?i)\bBearer\s+[^\s,;]+`)
-var secretAssignmentPattern = regexp.MustCompile(`(?i)(password|passwd|passphrase|private[_-]?key|credential|authorization|cookie|master[_-]?key|access[_-]?token|refresh[_-]?token|secret)(["']?\s*[:=]\s*["']?)[^"'\s,;}{]+`)
+var secretAssignmentPattern = regexp.MustCompile(`(?i)(password|passwd|passphrase|private[_-]?key|credential|authorization|cookie|master[_-]?key|access[_-]?token|refresh[_-]?token|api[_-]?key|token|secret)(["']?\s*[:=]\s*["']?)[^"'\s,;}{]+`)
 
 type Handler struct {
 	next slog.Handler
@@ -89,3 +89,7 @@ func redactText(value string) string {
 	value = bearerPattern.ReplaceAllString(value, "Bearer [REDACTED]")
 	return secretAssignmentPattern.ReplaceAllString(value, `$1$2[REDACTED]`)
 }
+
+// RedactText applies the same bounded secret filtering used by structured logs
+// to operator-safe persisted summaries. It must not be used as authorization.
+func RedactText(value string) string { return redactText(value) }

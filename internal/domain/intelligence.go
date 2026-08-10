@@ -23,9 +23,9 @@ const (
 )
 
 type EvidenceReference struct {
-	Kind      string
-	Reference string
-	Summary   string
+	Kind      string `json:"kind"`
+	Reference string `json:"reference"`
+	Summary   string `json:"summary,omitempty"`
 }
 
 type ActionType string

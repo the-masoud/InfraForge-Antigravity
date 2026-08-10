@@ -22,8 +22,9 @@ const (
 	ContextSectionLogs          ContextSection = "logs"
 	ContextSectionIncidents     ContextSection = "incidents"
 	ContextSectionRelationships ContextSection = "relationships"
-	MaxContextSections                         = 7
-	MaxContextFacts                            = 512
+	ContextSectionFindings      ContextSection = "findings"
+	MaxContextSections                         = 8
+	MaxContextFacts                            = 128
 	MaxContextAlerts                           = 128
 	MaxContextIncidents                        = 64
 	MaxContextRelationships                    = 256
@@ -58,6 +59,7 @@ const (
 // FactContext is an ephemeral view over authoritative facts. Confidence and
 // freshness are read-time assessments and are not additional stored facts.
 type FactContext struct {
+	ID          int64
 	Category    string
 	Name        string
 	Value       string
@@ -71,14 +73,42 @@ type FactContext struct {
 }
 
 type MonitoringContext struct {
+	ID         int64
 	State      string
 	ObservedAt time.Time
+	Freshness  KnowledgeFreshness
+	Metrics    *MetricContext
+}
+
+type MetricContext struct {
+	ID             int64
+	ObservedAt     time.Time
+	Freshness      KnowledgeFreshness
+	CPUPercent     float64
+	MemoryUsed     uint64
+	MemoryTotal    uint64
+	DiskPercent    float64
+	Load1M         float64
+	FailedServices int
+	LatencyMS      int64
 }
 
 type AlertContext struct {
+	ID        int64
 	Severity  domain.AlertSeverity
 	State     domain.AlertState
 	UpdatedAt time.Time
+}
+
+type FindingContext struct {
+	ID             int64
+	Kind           string
+	Severity       string
+	Summary        string
+	Explanation    string
+	Recommendation string
+	Evidence       []domain.EvidenceReference
+	ObservedAt     time.Time
 }
 
 // IncidentContext references an authoritative incident record without copying
@@ -146,6 +176,7 @@ type InfrastructureContext struct {
 	Logs           []domain.LogEvidence
 	Incidents      []IncidentContext
 	Relationships  []InfrastructureRelationship
+	Findings       []FindingContext
 	SectionResults []ContextSectionResult
 	AssembledAt    time.Time
 }
@@ -168,7 +199,7 @@ func ValidateContextRequest(request ContextRequest) error {
 		switch section {
 		case ContextSectionIdentity, ContextSectionFacts, ContextSectionMonitoring,
 			ContextSectionAlerts, ContextSectionLogs, ContextSectionIncidents,
-			ContextSectionRelationships:
+			ContextSectionRelationships, ContextSectionFindings:
 		default:
 			return fmt.Errorf("infrastructure context section %q is invalid", section)
 		}
@@ -202,11 +233,11 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 	}
 	if len(value.Facts) > MaxContextFacts || len(value.Alerts) > MaxContextAlerts ||
 		len(value.Logs) > domain.MaxLogEvidence || len(value.Incidents) > MaxContextIncidents ||
-		len(value.Relationships) > MaxContextRelationships || len(value.SectionResults) > MaxContextSections {
+		len(value.Relationships) > MaxContextRelationships || len(value.Findings) > 50 || len(value.SectionResults) > MaxContextSections {
 		return errors.New("infrastructure context exceeds a collection bound")
 	}
 	for _, fact := range value.Facts {
-		if len(fact.Value) > 4096 {
+		if fact.ID < 1 || len(fact.Value) > 1024 {
 			return errors.New("infrastructure context fact value exceeds its AI-context bound")
 		}
 		if err := domain.ValidateServerFact(domain.ServerFact{
@@ -226,11 +257,20 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 			return errors.New("infrastructure context fact scope is invalid")
 		}
 	}
-	if value.Monitoring != nil && (value.Monitoring.State == "" || len(value.Monitoring.State) > 64 || value.Monitoring.ObservedAt.IsZero()) {
+	if value.Monitoring != nil && (value.Monitoring.ID < 1 || value.Monitoring.State == "" || len(value.Monitoring.State) > 64 || value.Monitoring.ObservedAt.IsZero() || !validFreshness(value.Monitoring.Freshness)) {
 		return errors.New("infrastructure context monitoring state is invalid")
 	}
+	if value.Monitoring != nil && value.Monitoring.Metrics != nil {
+		metric := value.Monitoring.Metrics
+		if metric.ID < 1 || metric.ObservedAt.IsZero() || !validFreshness(metric.Freshness) || metric.MemoryUsed > metric.MemoryTotal ||
+			math.IsNaN(metric.CPUPercent) || math.IsInf(metric.CPUPercent, 0) ||
+			math.IsNaN(metric.DiskPercent) || math.IsInf(metric.DiskPercent, 0) {
+			return errors.New("infrastructure context metric summary is invalid")
+		}
+	}
 	for _, alert := range value.Alerts {
-		if alert.Severity == "" || alert.State == "" || alert.UpdatedAt.IsZero() {
+		if alert.ID < 1 || !domain.ValidAlertSeverity(alert.Severity) ||
+			!domain.ValidAlertState(alert.State) || alert.UpdatedAt.IsZero() {
 			return errors.New("infrastructure context contains an invalid alert")
 		}
 	}
@@ -270,6 +310,19 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 			return err
 		}
 	}
+	for _, finding := range value.Findings {
+		if finding.ID < 1 || finding.Kind == "" || len(finding.Kind) > 128 || finding.Severity == "" ||
+			finding.Summary == "" || len(finding.Summary) > domain.MaxIntelligenceTextLength ||
+			len(finding.Explanation) > domain.MaxIntelligenceTextLength || len(finding.Recommendation) > domain.MaxIntelligenceTextLength ||
+			finding.ObservedAt.IsZero() || len(finding.Evidence) > domain.MaxActionEvidence {
+			return errors.New("infrastructure context contains an invalid deterministic finding")
+		}
+		for _, evidence := range finding.Evidence {
+			if err := domain.ValidateEvidenceReference(evidence); err != nil {
+				return err
+			}
+		}
+	}
 	if len(value.SectionResults) == 0 {
 		return errors.New("infrastructure context requires explicit section results")
 	}
@@ -281,7 +334,7 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 		seenSections[result.Section] = struct{}{}
 		switch result.Section {
 		case ContextSectionIdentity, ContextSectionFacts, ContextSectionMonitoring, ContextSectionAlerts,
-			ContextSectionLogs, ContextSectionIncidents, ContextSectionRelationships:
+			ContextSectionLogs, ContextSectionIncidents, ContextSectionRelationships, ContextSectionFindings:
 		default:
 			return errors.New("infrastructure context section result is invalid")
 		}
@@ -295,4 +348,8 @@ func ValidateInfrastructureContext(value InfrastructureContext) error {
 		}
 	}
 	return nil
+}
+
+func validFreshness(value KnowledgeFreshness) bool {
+	return value == KnowledgeFreshnessCurrent || value == KnowledgeFreshnessStale || value == KnowledgeFreshnessUnknown
 }

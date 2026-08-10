@@ -50,7 +50,7 @@ and MCP access.
 
 ## 2. Current implementation status
 
-The current development application version is `0.4.0` (Phase 4). The SQLite schema version is `10`.
+The current development application version is `0.5.0` (Phase 5). The SQLite schema version is `11`.
 
 ### Implemented
 
@@ -229,7 +229,7 @@ InfraForge/
 go mod download
 go test ./...
 go vet ./...
-go build -trimpath -ldflags "-s -w -X main.version=0.4.0" `
+go build -trimpath -ldflags "-s -w -X main.version=0.5.0" `
   -o dist\infraforge.exe .\cmd\infraforge
 ```
 
@@ -240,7 +240,7 @@ go mod download
 go test ./...
 go vet ./...
 CGO_ENABLED=0 go build -trimpath \
-  -ldflags "-s -w -X main.version=0.4.0" \
+  -ldflags "-s -w -X main.version=0.5.0" \
   -o dist/infraforge ./cmd/infraforge
 ```
 
@@ -1673,6 +1673,63 @@ checksums, CycloneDX SBOMs, and provenance attestations. It also runs migration
 and restore drills. See [Phase 4 operations](docs/phase4-operations.md) for the
 API inventory, deployment checklist, credential-source limits, recovery steps,
 and remaining deliberate deferrals.
+
+## 30.2 Phase 5 bounded infrastructure reasoning
+
+Phase 5 completes the previously contract-only **Infrastructure Knowledge
+Layer** and **AI Reasoning Layer** described in
+`docs/infrastructure-intelligence-architecture.md`. It does not implement the
+separately documented Controlled Action Execution Layer.
+
+The knowledge assembler creates an ephemeral, server-scoped context from the
+authoritative server inventory, current `ServerFact` values, latest bounded
+metrics and monitoring state, current alert instances, deterministic discovery
+findings, and bounded service/package relationships. Persistent log
+intelligence and incident history are reported explicitly as unavailable; a
+failed source is never represented as authoritative empty evidence. Facts,
+metrics, alerts, and inventories remain in their existing stores.
+
+Reasoning is explicitly requested by an authorized operator through the
+**Reasoning** server-details tab, `POST /api/servers/{id}/reasoning`, or the
+`server_reason` MCP tool. Read history with
+`GET /api/servers/{id}/reasoning?before=&limit=` and one result with
+`GET /api/servers/{id}/reasoning/{runID}`. Permissions are `reasoning.read` and
+`reasoning.run`; service-token server scopes are repeated server-side.
+
+Configure an OpenAI-compatible chat-completions provider with non-secret TOML,
+environment, or CLI settings:
+
+```toml
+reasoning_provider = "openai_compatible"
+reasoning_endpoint = "https://provider.example/v1/chat/completions"
+reasoning_model = "operator-approved-model"
+reasoning_timeout = "45s"
+reasoning_max_output_bytes = 65536
+reasoning_max_concurrency = 2
+reasoning_max_tokens = 2048
+```
+
+Set the credential only through `INFRAFORGE_REASONING_API_KEY`. It is redacted
+by `config show`, never stored in SQLite, never returned through HTTP/MCP/UI,
+and never included in audit. Provider endpoints require HTTPS and a public DNS
+destination; redirects are disabled so credentials cannot cross origins.
+Requests have strict context, response, token, timeout, and concurrency bounds
+and no automatic retries.
+
+Provider input contains only the requested server's normalized bounded
+evidence. Infrastructure strings are delimited as untrusted data. Provider
+output must decode into the structured reasoning model, pass size/list/
+confidence validation, and reference only known evidence, resources, and the
+requested server. Results are advisory hypotheses and recommendations, never
+facts. Optional typed action proposals remain untrusted and cannot execute.
+Raw prompts, raw provider responses, hidden chain-of-thought, credentials, and
+SSH output are not persisted. Migration `0011_reasoning_intelligence` stores
+bounded run status, safe structured results, context digests, and evidence
+references. With no provider configured, deterministic InfraForge features
+continue normally and reasoning returns `provider_not_configured`.
+
+See [Phase 5 reasoning](docs/phase5-reasoning.md) for the security model,
+failure semantics, and data-flow details.
 
 ## 31. Rules for future contributors and AI agents
 

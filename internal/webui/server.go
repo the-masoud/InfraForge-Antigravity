@@ -27,6 +27,7 @@ import (
 	"github.com/infraforge/infraforge/internal/identity"
 	metricengine "github.com/infraforge/infraforge/internal/metrics"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/reasoningapp"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
 )
@@ -61,6 +62,7 @@ type Server struct {
 	policy       *controlpolicy.Service
 	externalURL  string
 	discovery    *discoveryapp.Service
+	reasoning    *reasoningapp.Service
 }
 
 type SecurityOptions struct {
@@ -72,6 +74,7 @@ type SecurityOptions struct {
 	Policy          *controlpolicy.Service
 	ExternalURL     string
 	Discovery       *discoveryapp.Service
+	Reasoning       *reasoningapp.Service
 }
 
 func New(
@@ -104,6 +107,7 @@ func NewSecure(
 		policy:       security.Policy,
 		externalURL:  strings.TrimRight(security.ExternalURL, "/"),
 		discovery:    security.Discovery,
+		reasoning:    security.Reasoning,
 	}
 	if len(readiness) > 0 {
 		server.readiness = readiness[0]
@@ -143,6 +147,9 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /api/servers/{id}/check", s.checkServer)
 	mux.HandleFunc("POST /api/servers/{id}/discover", s.discoverServer)
 	mux.HandleFunc("GET /api/servers/{id}/intelligence", s.serverIntelligence)
+	mux.HandleFunc("GET /api/servers/{id}/reasoning", s.reasoningHistory)
+	mux.HandleFunc("POST /api/servers/{id}/reasoning", s.runReasoning)
+	mux.HandleFunc("GET /api/servers/{id}/reasoning/{runID}", s.getReasoningRun)
 	mux.HandleFunc("GET /api/servers/{id}/inventory/{scope}", s.serverInventory)
 	mux.HandleFunc("GET /api/servers/{id}/status", s.serverStatus)
 	mux.HandleFunc("GET /api/servers/{id}/services", s.serverServices)

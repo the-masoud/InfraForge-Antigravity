@@ -51,3 +51,11 @@ func TestHandlerRedactsSecretAssignmentsInFreeText(t *testing.T) {
 		t.Fatalf("secret assignment was exposed: %s", rendered)
 	}
 }
+
+func TestRedactTextCoversGenericTokenAndAPIKeyAssignments(t *testing.T) {
+	for _, value := range []string{"token=hidden-value", "api_key: hidden-value"} {
+		if output := RedactText(value); strings.Contains(output, "hidden-value") {
+			t.Fatalf("secret assignment was not redacted: %q", output)
+		}
+	}
+}

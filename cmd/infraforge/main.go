@@ -25,10 +25,14 @@ import (
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
 	"github.com/infraforge/infraforge/internal/jobs"
+	"github.com/infraforge/infraforge/internal/knowledge"
 	"github.com/infraforge/infraforge/internal/logsafe"
 	"github.com/infraforge/infraforge/internal/mcpserver"
 	"github.com/infraforge/infraforge/internal/metrics"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
+	"github.com/infraforge/infraforge/internal/reasoning"
+	"github.com/infraforge/infraforge/internal/reasoning/openaicompat"
+	"github.com/infraforge/infraforge/internal/reasoningapp"
 	"github.com/infraforge/infraforge/internal/sshx"
 	"github.com/infraforge/infraforge/internal/store"
 	"github.com/infraforge/infraforge/internal/vault"
@@ -420,10 +424,19 @@ func runHTTP(args []string) error {
 	metricsCollector := metrics.New(repository, sshManager, logger, cfg.MetricsInterval)
 	metricsCollector.Start(ctx)
 	readiness.set(true, "")
+	contextAssembler := knowledge.NewAssembler(repository)
+	var analyzer reasoning.Analyzer
+	if cfg.ReasoningProvider == "openai_compatible" {
+		analyzer, err = openaicompat.New(openaicompat.Config{Endpoint: cfg.ReasoningEndpoint, Model: cfg.ReasoningModel, APIKey: os.Getenv("INFRAFORGE_REASONING_API_KEY"), Timeout: cfg.ReasoningTimeout, MaxOutputBytes: cfg.ReasoningMaxOutputBytes, MaxConcurrency: cfg.ReasoningMaxConcurrency, MaxTokens: cfg.ReasoningMaxTokens})
+		if err != nil {
+			return fmt.Errorf("initialize reasoning provider: %w", err)
+		}
+	}
+	reasoningService := reasoningapp.New(contextAssembler, analyzer, map[bool]string{true: cfg.ReasoningProvider, false: "not_configured"}[analyzer != nil], repository)
 
 	mcpHTTP := mcp.NewStreamableHTTPHandler(func(request *http.Request) *mcp.Server {
 		actor, _ := identity.ActorFromContext(request.Context())
-		return mcpserver.NewForActor(repository, sshManager, version, logger, policyService, actor)
+		return mcpserver.NewForActorWithReasoning(repository, sshManager, version, logger, policyService, reasoningService, actor)
 	}, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
@@ -444,7 +457,7 @@ func runHTTP(args []string) error {
 	web := webui.NewSecure(repository, sshManager, version, webui.SecurityOptions{
 		AdminToken: adminToken, MCPToken: mcpToken, AllowedNetworks: allowedNetworks,
 		Identity: identityService, SecureCookie: cfg.Mode == config.ModeProduction || cfg.TLSCertFile != "",
-		Policy: policyService, ExternalURL: cfg.ExternalURL, Discovery: discoveryService,
+		Policy: policyService, ExternalURL: cfg.ExternalURL, Discovery: discoveryService, Reasoning: reasoningService,
 	}, logger, readiness.get)
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,

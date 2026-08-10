@@ -1,7 +1,7 @@
 const state = {
   servers: [], status: null, audit: [], monitors: [], jobs: [], approvals: [],
   actor: null, editing: null, query: "",
-  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null },
+  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, reasoning: null, metricsRange: "24h", historyTable: false, historyRequest: null },
   administration: { tab: "users", data: null }
 };
 const $ = (selector) => document.querySelector(selector);
@@ -240,6 +240,7 @@ function openServerDetails(server, check = null) {
 	intelligence: null,
 	serviceInventory: null,
 	packages: null,
+	reasoning: null,
     metricsRange: "24h",
     historyTable: false,
     historyRequest: null
@@ -482,6 +483,12 @@ function findingsMarkup(intelligence) {
   return items.length ? `<div class="journal-list">${items.map(item => `<article><time>${escapeHTML(formatDate(item.observedAt))}</time><span class="status-badge">${escapeHTML(item.severity)}</span><h3>${escapeHTML(item.summary)}</h3><p>${escapeHTML(item.explanation)}</p><strong>Recommendation</strong><p>${escapeHTML(item.recommendation)}</p></article>`).join("")}</div>` : `<div class="details-state"><strong>No active infrastructure findings.</strong><p>InfraForge found no deterministic Phase 3 discovery issue requiring operator attention.</p></div>`;
 }
 
+function reasoningMarkup(history) {
+  const runs = history?.runs || [];
+  const cards = runs.map(item => { const run=item.run||{}; const analysis=item.analysis; return `<article class="reasoning-card"><header><span class="status-badge status-${escapeHTML(run.status||"unknown")}">${escapeHTML(run.status||"unknown")}</span><time>${escapeHTML(formatDate(run.startedAt))}</time></header><h3>${escapeHTML(run.objective||"Analysis")}</h3>${analysis ? `<p><strong>${escapeHTML(analysis.problemStatement)}</strong></p><p>${escapeHTML(analysis.explanation)}</p><small>Confidence ${Math.round(Number(analysis.confidence||0)*100)}% · advisory inference, not authoritative fact</small><h4>Recommendations</h4><ul>${(analysis.recommendations||[]).map(value=>`<li>${escapeHTML(value.summary)} <span class="status-badge">${escapeHTML(value.risk)}</span></li>`).join("")||"<li>No recommendation returned.</li>"}</ul>` : `<p class="subtle">${escapeHTML(run.errorSummary||"No structured result is available.")}</p>`}</article>`; }).join("");
+  return `<div class="details-section"><form id="reasoning-form" class="reasoning-form"><label>Analysis objective<textarea name="objective" maxlength="2000" required placeholder="Explain the most likely cause of the current server issue and recommend safe next steps."></textarea></label><button class="button button-primary" ${can("reasoning.run")?"":"disabled"}>Analyze bounded evidence</button></form><p class="details-notice">Reasoning receives only bounded, server-scoped, normalized evidence. Results are advisory and cannot execute infrastructure actions.</p>${cards||`<div class="details-state">No reasoning runs exist for this server.</div>`}</div>`;
+}
+
 function renderDetails() {
   const { server, tab, status, services, failedServices, logs, history, intelligence, serviceInventory, packages } = state.details;
   if (!server) return;
@@ -496,6 +503,7 @@ function renderDetails() {
 	if (tab === "service-inventory") detailsContent.innerHTML = inventoryMarkup(serviceInventory, "services");
 	if (tab === "packages") detailsContent.innerHTML = inventoryMarkup(packages, "packages");
 	if (tab === "findings") detailsContent.innerHTML = findingsMarkup(intelligence);
+	if (tab === "reasoning") detailsContent.innerHTML = reasoningMarkup(state.details.reasoning);
 }
 
 async function loadDetailsTab(tab, force = false) {
@@ -559,6 +567,8 @@ async function loadDetailsTab(tab, force = false) {
 	  const key = tab === "packages" ? "packages" : "serviceInventory";
 	  const scope = tab === "packages" ? "packages" : "services";
 	  if (force || !details[key]) details[key] = await api(`/api/servers/${details.server.id}/inventory/${scope}?limit=200`);
+	} else if (tab === "reasoning") {
+	  if (force || !details.reasoning) details.reasoning = await api(`/api/servers/${details.server.id}/reasoning?limit=20`);
     }
     renderDetails();
     if (tab === "services") {
@@ -811,6 +821,11 @@ detailsDialog.addEventListener("click", event => {
     loadDetailsTab("logs", true);
   }
 });
+detailsDialog.addEventListener("submit", event => {
+	if (!event.target.matches("#reasoning-form")) return;
+	event.preventDefault(); const button=event.target.querySelector("button"); const objective=new FormData(event.target).get("objective"); button.disabled=true; button.textContent="Analyzing…";
+	api(`/api/servers/${state.details.server.id}/reasoning`, {method:"POST",body:JSON.stringify({objective})}).then(()=>{state.details.reasoning=null;notify("Reasoning completed.");return loadDetailsTab("reasoning",true)}).catch(error=>notify(error.message,true)).finally(()=>{button.disabled=false;button.textContent="Analyze bounded evidence"});
+});
 detailsDialog.addEventListener("change", event => {
 	if (event.target.matches("#metrics-range")) {
 		state.details.metricsRange = event.target.value;
@@ -829,7 +844,7 @@ detailsDialog.addEventListener("input", event => {
 });
 detailsDialog.addEventListener("close", () => {
 	if (state.details.historyRequest) state.details.historyRequest.abort();
-  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null };
+  state.details = { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, reasoning: null, metricsRange: "24h", historyTable: false, historyRequest: null };
   detailsContent.innerHTML = `<div class="details-state">Select a server to load details.</div>`;
 });
 

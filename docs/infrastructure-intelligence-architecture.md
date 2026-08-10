@@ -72,6 +72,10 @@ It must not expose raw secrets, authentication material, HTTP identity metadata,
 
 ## Infrastructure Knowledge Layer — approved context
 
+Phase 5 implements this layer as a bounded ephemeral assembler over existing
+authoritative stores. Persistent logs and incidents remain explicit unavailable
+sections rather than fabricated empty evidence.
+
 The knowledge layer assembles an ephemeral read model from existing authoritative sources:
 
 - server inventory for identity;
@@ -99,6 +103,11 @@ Future relationship concepts include:
 These are vocabulary only. Phase 3A.3 adds no graph database, relationship table, relationship persistence, or inference engine.
 
 ## AI Reasoning Layer — analysis, not authority
+
+Phase 5 implements this layer through a provider-neutral analyzer, a hardened
+OpenAI-compatible HTTPS adapter, validated evidence references, safe run
+persistence, and authorized API/MCP/UI workflows. It does not implement action
+authorization or execution.
 
 The future reasoning layer receives only approved `InfrastructureContext`. It may correlate facts, monitoring signals, alerts, sanitized log evidence, incidents, and relationships to produce:
 

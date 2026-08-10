@@ -21,39 +21,39 @@ const (
 )
 
 type AnalysisRequest struct {
-	Context     knowledge.InfrastructureContext
-	Objective   string
-	RequestedAt time.Time
+	Context     knowledge.InfrastructureContext `json:"context"`
+	Objective   string                          `json:"objective"`
+	RequestedAt time.Time                       `json:"requestedAt"`
 }
 
 type ProbableCause struct {
-	Summary    string
-	Confidence float64
-	Evidence   []domain.EvidenceReference
+	Summary    string                     `json:"summary"`
+	Confidence float64                    `json:"confidence"`
+	Evidence   []domain.EvidenceReference `json:"evidence"`
 }
 
 type EvidenceGap struct {
-	Description       string
-	SuggestedEvidence string
+	Description       string `json:"description"`
+	SuggestedEvidence string `json:"suggestedEvidence"`
 }
 
 // Recommendation is advisory. ProposedAction remains an untrusted request and
 // cannot be passed to the controlled Executor without policy and authorization.
 type Recommendation struct {
-	Summary        string
-	Risk           domain.ActionRisk
-	ProposedAction *domain.ActionRequest
+	Summary        string                `json:"summary"`
+	Risk           domain.ActionRisk     `json:"risk"`
+	ProposedAction *domain.ActionRequest `json:"proposedAction,omitempty"`
 }
 
 type AnalysisResult struct {
-	ProblemStatement string
-	Explanation      string
-	ProbableCauses   []ProbableCause
-	Uncertainty      string
-	EvidenceGaps     []EvidenceGap
-	Recommendations  []Recommendation
-	Confidence       float64
-	GeneratedAt      time.Time
+	ProblemStatement string           `json:"problemStatement"`
+	Explanation      string           `json:"explanation"`
+	ProbableCauses   []ProbableCause  `json:"probableCauses"`
+	Uncertainty      string           `json:"uncertainty"`
+	EvidenceGaps     []EvidenceGap    `json:"evidenceGaps"`
+	Recommendations  []Recommendation `json:"recommendations"`
+	Confidence       float64          `json:"confidence"`
+	GeneratedAt      time.Time        `json:"generatedAt"`
 }
 
 type Analyzer interface {

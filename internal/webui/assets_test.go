@@ -77,6 +77,9 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 		"Discovery has not run for this server.",
 		"No authoritative",
 		"No active infrastructure findings.",
+		"/reasoning?limit=20",
+		"Analyze bounded evidence",
+		"advisory inference, not authoritative fact",
 	} {
 		if !strings.Contains(string(script), required) {
 			t.Fatalf("embedded UI is missing sensitive-data cleanup %q", required)
@@ -104,7 +107,7 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 	}
 	for _, tab := range []string{
 		"overview", "hardware", "storage", "network", "services", "logs", "history",
-		"discovery", "service-inventory", "packages", "findings",
+		"discovery", "service-inventory", "packages", "findings", "reasoning",
 	} {
 		if !strings.Contains(string(page), `data-details-tab="`+tab+`"`) {
 			t.Fatalf("server details UI is missing %q tab", tab)

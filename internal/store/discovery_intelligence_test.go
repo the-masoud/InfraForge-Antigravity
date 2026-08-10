@@ -104,7 +104,7 @@ func TestDiscoveryMigrationUpgradesVersion8WithoutChangingExistingData(t *testin
 		t.Fatalf("fact=%+v err=%v", fact, err)
 	}
 	status, err := InspectMigrations(ctx, path, time.Second)
-	if err != nil || status.CurrentVersion != 10 {
+	if err != nil || status.CurrentVersion != 11 {
 		t.Fatalf("status=%+v err=%v", status, err)
 	}
 	var fk []struct{}

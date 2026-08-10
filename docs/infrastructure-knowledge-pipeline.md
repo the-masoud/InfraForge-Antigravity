@@ -34,7 +34,7 @@ Validated DiscoveryResult / DiscoveredFact
 ServerFact Repository (authoritative current knowledge)
         |
         v
-Infrastructure Context Assembler (future, read-only)
+Infrastructure Context Assembler (Phase 5, read-only)
         |
         v
 ApprovedContextReader
@@ -52,7 +52,9 @@ verification determines whether the problem resolved, improved, stayed
 unchanged, became worse, or could not be verified before closure, rollback, or
 escalation.
 
-Phase 3A.3 defines contracts and boundaries only. No component in this diagram is wired into the running application.
+Phase 3A.3 originally defined contracts and boundaries only. Phase 5 now wires
+the bounded context assembler and provider-neutral reasoning workflow; action
+authorization and execution remain unwired.
 
 ## Discovery and normalization boundary
 
@@ -101,7 +103,9 @@ No new persistence or duplicate copy is introduced.
 
 It is not stored. It contains no SQL rows, database handles, credentials, private keys, raw commands, raw discovery output, or collector implementation details.
 
-`ApprovedContextReader` is the intended boundary for future AI, MCP, and API consumers. Authorization and visibility policy must be resolved before and during assembly. Consumers never receive direct repository or database access.
+`ApprovedContextReader` is the Phase 5 boundary for AI, MCP, and API consumers.
+Authorization and visibility policy must be resolved before and during assembly.
+Consumers never receive direct repository or database access.
 
 ## Infrastructure relationships
 

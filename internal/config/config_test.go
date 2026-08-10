@@ -263,6 +263,36 @@ func TestRenderRedactsMasterKey(t *testing.T) {
 	}
 }
 
+func TestRenderRedactsReasoningAPIKey(t *testing.T) {
+	clearConfigEnvironment(t)
+	dir := t.TempDir()
+	secret := "provider-secret-never-rendered"
+	t.Setenv("INFRAFORGE_REASONING_API_KEY", secret)
+	t.Setenv("INFRAFORGE_REASONING_PROVIDER", "openai_compatible")
+	t.Setenv("INFRAFORGE_REASONING_ENDPOINT", "https://api.example.com/v1/chat/completions")
+	t.Setenv("INFRAFORGE_REASONING_MODEL", "test-model")
+	cfg, err := Load([]string{"--data-dir", dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := Render(cfg)
+	if strings.Contains(rendered, secret) || !strings.Contains(rendered, `reasoning_api_key = "[REDACTED]"`) {
+		t.Fatalf("reasoning secret was not safely redacted: %s", rendered)
+	}
+}
+
+func TestReasoningSecretCannotBeStoredInTOML(t *testing.T) {
+	clearConfigEnvironment(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte("reasoning_api_key = \"must-not-load\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load([]string{"--config", path, "--data-dir", dir}); err == nil || !strings.Contains(err.Error(), "unknown config setting") {
+		t.Fatalf("secret TOML field error=%v", err)
+	}
+}
+
 func TestExplicitMissingConfigFails(t *testing.T) {
 	clearConfigEnvironment(t)
 	_, err := Load([]string{"--config", filepath.Join(t.TempDir(), "missing.toml")})
