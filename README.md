@@ -50,7 +50,7 @@ and MCP access.
 
 ## 2. Current implementation status
 
-The current development application version is `0.5.0` (Phase 5). The SQLite schema version is `11`.
+The current development application version is `0.6.0` (Phase 6). The SQLite schema version is `12`.
 
 ### Implemented
 
@@ -93,6 +93,9 @@ The current development application version is `0.5.0` (Phase 5). The SQLite sch
 - Prometheus metrics protected by authentication, permission checks, and the
   network allowlist.
 - MCP tools, resources, and prompts filtered by the authenticated principal.
+- Persistent operational log evidence normalization, redaction, windowed deduplication, and cursor pagination.
+- Typed infrastructure relationships tracking (observed facts vs inferred graph edges with confidence and expiration).
+- Opt-in background recurring discovery scheduler with minimum interval, lease controls, and coalescing.
 - Online backups, automatic pre-migration backups, checksums, manifests,
   integrity verification, retention, and offline restore.
 - Windows and Linux CI, Linux race tests, vulnerability scanning, migration
@@ -156,16 +159,31 @@ flowchart LR
 | Path | Responsibility |
 |---|---|
 | `cmd/infraforge` | CLI, startup lifecycle, HTTP/STDIO modes, graceful shutdown |
+| `internal/actions` | Contracts for policy-controlled actions (PolicyValidator, Authorizer, Executor, Verifier, AuditRecorder) |
+| `internal/alerts` | Alert rules, evaluation state machine, transition service, checkpoints, webhooks |
 | `internal/config` | Defaults, TOML, environment, CLI precedence, validation, redaction |
-| `internal/store` | SQLite repositories, migrations, backups, jobs, monitoring, alerts |
-| `internal/vault` | AES-GCM encryption using the InfraForge master key |
-| `internal/identity` | Password hashing, sessions, login throttling, tokens, OAuth |
-| `internal/policy` | Policy matching, approvals, payload digests, target-network checks |
-| `internal/sshx` | SSH, SFTP, structured commands, host-key verification |
+| `internal/discovery` | Core discovery contracts, providers, normalizers, fact definitions |
+| `internal/discovery/linux` | SSH-based read-only Linux host fact, systemd, and dpkg extraction |
+| `internal/discovery/linuxrun` | Discovery execution pipeline with timeout handling and safety bounds |
+| `internal/discoveryapp` | Service layer coordinating manual and recurring discovery runs |
+| `internal/domain` | Core domain models, entities, enums, relationship types, error definitions |
+| `internal/identity` | Password hashing (Argon2id), sessions, login throttling, tokens, OAuth 2.0 PKCE |
+| `internal/inventory` | Fact extraction, systemd service collection, dpkg package collection, inventory reconciliation |
 | `internal/jobs` | Durable scheduler, leases, retries, cancellation, alert delivery |
-| `internal/mcpserver` | MCP tools, resources, prompts, and per-principal visibility |
-| `internal/webui` | HTTP API, authentication middleware, security headers, embedded UI |
-| `internal/logsafe` | Structured-log secret redaction |
+| `internal/knowledge` | Continuous infrastructure knowledge contracts and pipeline definitions |
+| `internal/logintelligence` | System log parser, sensitive value redaction, signature generation, windowed aggregation |
+| `internal/logsafe` | Structured-log secret redaction wrapper |
+| `internal/mcpserver` | MCP tools, resources, prompts, and per-principal visibility filtering |
+| `internal/metrics` | Independent lease-controlled background host metrics collector |
+| `internal/observability` | Server overview, system stats, health history, aggregated health views |
+| `internal/policy` | Policy matching, approvals, payload digests, target-network CIDR checks |
+| `internal/reasoning` | Provider-neutral AI reasoning analyzer contracts, prompt assembly, validation |
+| `internal/reasoning/openaicompat` | Hardened HTTPS client adapter for OpenAI-compatible LLM endpoints |
+| `internal/reasoningapp` | Service layer coordinating reasoning runs, context assembly, and persistence |
+| `internal/sshx` | SSH, SFTP, structured commands, host-key verification, break-glass shell security |
+| `internal/store` | SQLite repositories, migrations 0001–0012, backups, jobs, monitoring, alerts |
+| `internal/vault` | AES-GCM encryption using the InfraForge master key |
+| `internal/webui` | HTTP API, authentication middleware, security headers, embedded Web UI |
 
 ## 4. Repository layout
 

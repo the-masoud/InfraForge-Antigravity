@@ -119,7 +119,7 @@ func TestPhase6PersistentEvidenceRelationshipAndSchedule(t *testing.T) {
 func TestPhase6InferredRelationshipAndBoundedEvidenceIsolation(t *testing.T) {
 	repo, server := phase6Store(t)
 	ctx := context.Background()
-	now := time.Date(2026, 8, 10, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	confidence := 0.75
 	expires := now.Add(time.Hour)
 	inferred := domain.InfrastructureRelationship{ServerID: server.ID, Class: domain.RelationshipInferred, SourceKind: "service", SourceIdentifier: "api.service", Type: "depends_on", TargetKind: "service", TargetIdentifier: "database.service", Producer: "approved_inference:test", Provenance: "bounded_test", Evidence: []domain.EvidenceReference{{Kind: "inventory", Reference: "services:api.service", Summary: "approved bounded evidence"}}, Confidence: &confidence, ObservedAt: now, ExpiresAt: &expires, State: domain.KnowledgeCurrent}
