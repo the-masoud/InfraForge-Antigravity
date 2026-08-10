@@ -1,0 +1,72 @@
+name: Reproducible release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            artifact: infraforge-linux-amd64
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            artifact: infraforge-windows-amd64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - name: Build deterministic binary
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: mkdir -p dist/package && go build -trimpath -buildvcs=true -ldflags="-s -w -buildid=" -o "dist/package/${{ matrix.artifact }}" ./cmd/infraforge
+      - name: Create deterministic release archive
+        shell: bash
+        run: tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist/package "${{ matrix.artifact }}"
+      - name: Generate archive checksum
+        shell: bash
+        run: cd dist && sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: ./dist/package/${{ matrix.artifact }}
+          format: cyclonedx-json
+          output-file: ./dist/${{ matrix.artifact }}.sbom.cdx.json
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ./dist/${{ matrix.artifact }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}.tar.gz
+            dist/${{ matrix.artifact }}.tar.gz.sha256
+            dist/${{ matrix.artifact }}.sbom.cdx.json
+
+  restore-drill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+      - name: Migration and backup restore drills
+        run: go test -count=1 -v ./internal/store -run 'Test(FreshDatabaseMigration|Phase4MigrationUpgradesVersion9|ManualBackupCreateVerifyAndTamperDetection|AdoptPrototypeAndCreateBackup)'

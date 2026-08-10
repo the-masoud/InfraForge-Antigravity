@@ -39,9 +39,11 @@
         <h1>Your fleet, ready for<br><em>agent-assisted operations.</em></h1>
         <p class="hero-copy">Keep SSH access in one encrypted vault. Inspect health here, then let MCP-compatible agents work through guarded tools.</p>
       </div>
+      <div class="hero-actions">
+      <button class="button button-quiet" id="open-administration">Administration</button>
       <button class="button button-primary" id="add-server">
         <span aria-hidden="true">＋</span> Add server
-      </button>
+      </button></div>
     </section>
 
     <section class="stats" aria-label="Fleet status">
@@ -156,6 +158,17 @@
         <button class="button button-quiet" type="button" data-details-refresh>Refresh current section</button>
         <button class="button button-primary" type="button" data-details-close>Close</button>
       </footer>
+    </div>
+  </dialog>
+
+  <dialog id="administration-dialog" class="administration-dialog">
+    <div class="administration-modal">
+      <header class="dialog-header administration-header"><div><p class="eyebrow">CONTROL PLANE</p><h2>Administration</h2><p class="details-subtitle">Manage identities, policy, scheduling, alerts, and audit history.</p></div><button class="dialog-close" type="button" data-admin-close aria-label="Close">&times;</button></header>
+      <nav class="administration-tabs" aria-label="Administration sections">
+        <button class="admin-tab active" data-admin-tab="users">Users</button><button class="admin-tab" data-admin-tab="tokens">Tokens</button><button class="admin-tab" data-admin-tab="oauth">OAuth clients</button><button class="admin-tab" data-admin-tab="roles">Roles</button><button class="admin-tab" data-admin-tab="groups">Server groups</button><button class="admin-tab" data-admin-tab="profiles">Credentials</button><button class="admin-tab" data-admin-tab="policies">Policies</button><button class="admin-tab" data-admin-tab="approvals">Approvals</button><button class="admin-tab" data-admin-tab="monitors">Monitors</button><button class="admin-tab" data-admin-tab="jobs">Jobs</button><button class="admin-tab" data-admin-tab="alertRules">Alert rules</button><button class="admin-tab" data-admin-tab="alerts">Alerts</button><button class="admin-tab" data-admin-tab="webhooks">Webhooks</button><button class="admin-tab" data-admin-tab="audit">Audit</button>
+      </nav>
+      <div class="administration-content" id="administration-content" aria-live="polite"></div>
+      <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-admin-refresh>Refresh</button><button class="button button-primary" type="button" data-admin-close>Close</button></footer>
     </div>
   </dialog>
 

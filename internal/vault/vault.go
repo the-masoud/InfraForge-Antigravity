@@ -38,6 +38,34 @@ func OpenWithOptions(dataDir string, allowGenerate bool) (*Vault, error) {
 	return &Vault{aead: aead}, nil
 }
 
+// OpenKeyMaterial constructs a vault from operator-supplied key material
+// without reading or modifying InfraForge's normal key sources.
+func OpenKeyMaterial(value string) (*Vault, error) {
+	key, err := parseKeyMaterial(strings.TrimSpace(value))
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("initialize credential cipher: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("initialize credential encryption: %w", err)
+	}
+	return &Vault{aead: aead}, nil
+}
+
+func parseKeyMaterial(value string) ([]byte, error) {
+	if decoded, err := base64.StdEncoding.DecodeString(value); err == nil && len(decoded) == keySize {
+		return decoded, nil
+	}
+	if len(value) == keySize {
+		return []byte(value), nil
+	}
+	return nil, errors.New("key material must be exactly 32 raw bytes or base64 for 32 bytes")
+}
+
 func Validate(dataDir string, allowGenerate bool) error {
 	if strings.TrimSpace(os.Getenv("INFRAFORGE_MASTER_KEY")) != "" {
 		_, err := loadKey(dataDir, false)
@@ -58,13 +86,11 @@ func Validate(dataDir string, allowGenerate bool) error {
 
 func loadKey(dataDir string, allowGenerate bool) ([]byte, error) {
 	if value := strings.TrimSpace(os.Getenv("INFRAFORGE_MASTER_KEY")); value != "" {
-		if decoded, err := base64.StdEncoding.DecodeString(value); err == nil && len(decoded) == keySize {
-			return decoded, nil
+		key, err := parseKeyMaterial(value)
+		if err != nil {
+			return nil, errors.New("INFRAFORGE_MASTER_KEY must be exactly 32 raw bytes or base64 for 32 bytes")
 		}
-		if len(value) == keySize {
-			return []byte(value), nil
-		}
-		return nil, errors.New("INFRAFORGE_MASTER_KEY must be exactly 32 raw bytes or base64 for 32 bytes")
+		return key, nil
 	}
 
 	path := filepath.Join(dataDir, "master.key")

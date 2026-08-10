@@ -98,7 +98,7 @@ func (s *Service) DiscoverServer(ctx context.Context, serverID int64, networks [
 		return finishFailure("server_disabled", errors.New("server is disabled"))
 	}
 	target := sshtransport.Target{ServerID: secret.ID, Address: secret.Host, Port: secret.Port, Username: secret.Username, AuthType: secret.AuthType, HostFingerprint: secret.HostFingerprint, AllowedNetworks: append([]netip.Prefix(nil), networks...)}
-	discovered, err := s.run(ctx, target, sshtransport.Credential{Secret: secret.Credential, KeyPassphrase: secret.KeyPassphrase})
+	discovered, err := s.run(ctx, target, sshtransport.Credential{Secret: secret.Credential, KeyPassphrase: secret.KeyPassphrase, Certificate: secret.Certificate})
 	if err != nil {
 		code := classifyFailure(err)
 		var mismatch *sshtransport.HostIdentityError

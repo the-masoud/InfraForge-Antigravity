@@ -139,10 +139,14 @@ func (s *Scheduler) deliverAlert(ctx context.Context) {
 	if len(endpoints) == 0 {
 		return
 	}
-	body, _ := json.Marshal(map[string]any{"event": "infraforge.alert", "alert": alert})
 	allSucceeded := true
 	client := &http.Client{Timeout: 10 * time.Second}
 	for _, endpoint := range endpoints {
+		body, err := alertDestinationPayload(endpoint.Webhook.Type, alert)
+		if err != nil {
+			allSucceeded = false
+			continue
+		}
 		mac := hmac.New(sha256.New, []byte(endpoint.Secret))
 		_, _ = mac.Write(body)
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.Webhook.URL, bytes.NewReader(body))
@@ -163,6 +167,17 @@ func (s *Scheduler) deliverAlert(ctx context.Context) {
 	}
 	if err := s.store.RecordAlertDelivery(context.Background(), alert.ID, allSucceeded); err != nil {
 		s.log.Error("record alert delivery failed", "alert_id", alert.ID, "error", err)
+	}
+}
+
+func alertDestinationPayload(destinationType string, alert domain.Alert) ([]byte, error) {
+	switch destinationType {
+	case "", "generic":
+		return json.Marshal(map[string]any{"event": "infraforge.alert", "alert": alert})
+	case "slack":
+		return json.Marshal(map[string]any{"text": fmt.Sprintf("InfraForge alert #%d [%s]: %s", alert.ID, alert.State, alert.Summary)})
+	default:
+		return nil, errors.New("unsupported alert destination type")
 	}
 }
 

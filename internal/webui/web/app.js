@@ -1,7 +1,8 @@
 const state = {
   servers: [], status: null, audit: [], monitors: [], jobs: [], approvals: [],
   actor: null, editing: null, query: "",
-  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null }
+  details: { server: null, tab: "overview", status: null, services: null, failedServices: null, logs: null, history: null, intelligence: null, serviceInventory: null, packages: null, metricsRange: "24h", historyTable: false, historyRequest: null },
+  administration: { tab: "users", data: null }
 };
 const $ = (selector) => document.querySelector(selector);
 const list = $("#server-list");
@@ -11,6 +12,8 @@ const form = $("#server-form");
 const toast = $("#toast");
 const detailsDialog = $("#server-details-dialog");
 const detailsContent = $("#details-content");
+const administrationDialog = $("#administration-dialog");
+const administrationContent = $("#administration-content");
 
 function clearLoginSecrets() {
   const loginForm = $("#login-form");
@@ -847,7 +850,130 @@ async function exportServerReport() {
     notify(error.message, true);
   }
 }
+
+const administrationEndpoints = {
+  users: "/api/users?limit=100", tokens: "/api/tokens?limit=100", oauth: "/api/oauth-clients?limit=100", roles: "/api/roles?limit=100",
+  groups: "/api/server-groups?limit=100", profiles: "/api/credential-profiles?limit=100", policies: "/api/policies?limit=100",
+  approvals: "/api/approvals?limit=100", monitors: "/api/monitors?limit=100",
+  jobs: "/api/jobs?limit=100", alertRules: "/api/alert-rules?limit=100", alerts: "/api/alerts?limit=100", webhooks: "/api/webhooks?limit=100", audit: "/api/audit?limit=100"
+};
+
+function administrationForm(tab) {
+  if (tab === "users") return `<form class="admin-form" data-admin-create="users"><label>Username<input name="username" required maxlength="80"></label><label>Display name<input name="displayName" maxlength="120"></label><label>Password<input name="password" type="password" minlength="14" required autocomplete="new-password"></label><label>Role<select name="role"><option>viewer</option><option>operator</option><option>auditor</option><option>administrator</option></select></label><div class="wide"><button class="button button-primary">Create user</button></div></form>`;
+  if (tab === "tokens") return `<form class="admin-form" data-admin-create="tokens"><label>Name<input name="name" required maxlength="100"></label><label>Expires in days<input name="expiresInDays" type="number" min="1" max="365" value="30"></label><label class="wide">Permissions<input name="permissions" value="servers.read,operations.read,jobs.read"></label><label>Server IDs<input name="serverIds" placeholder="1,2"></label><label>Source CIDRs<input name="sourceCidrs" placeholder="10.0.0.0/8"></label><div class="wide"><button class="button button-primary">Create token</button></div></form>`;
+  if (tab === "roles") return `<form class="admin-form" data-admin-create="roles"><label>Name<input name="name" required maxlength="80"></label><label>Description<input name="description" maxlength="300"></label><label class="wide">Permissions<input name="permissions" required placeholder="servers.read,jobs.read"></label><div class="wide"><button class="button button-primary">Create custom role</button></div></form>`;
+  if (tab === "groups") return `<form class="admin-form" data-admin-create="groups"><label>Name<input name="name" required maxlength="80"></label><label>Description<input name="description" maxlength="300"></label><label class="wide">Server IDs<input name="serverIds" placeholder="1,2,3"></label><div class="wide"><button class="button button-primary">Create server group</button></div></form>`;
+  if (tab === "profiles") return `<form class="admin-form" data-admin-create="profiles"><label>Name<input name="name" required maxlength="100"></label><label>Description<input name="description" maxlength="300"></label><label>Authentication<select name="authType"><option value="password">Password</option><option value="private_key">Private key</option><option value="ssh_agent">SSH agent</option><option value="ssh_certificate">SSH certificate</option></select></label><label>Secret source<select name="sourceType"><option value="encrypted">Encrypted vault</option><option value="ssh_agent">SSH_AUTH_SOCK agent</option><option value="environment">Protected environment reference</option><option value="protected_file">Protected file</option></select></label><label class="wide">Source reference<input name="sourceRef" placeholder="INFRAFORGE_SECRET_NAME or absolute path"></label><label>Password<input name="password" type="password" autocomplete="new-password"></label><label class="wide">Private key<textarea name="privateKey" rows="5" spellcheck="false"></textarea></label><label class="wide">OpenSSH user certificate<textarea name="certificate" rows="3" spellcheck="false"></textarea></label><label class="wide">Key passphrase<input name="keyPassphrase" type="password" autocomplete="new-password"></label><div class="wide"><button class="button button-primary">Create credential profile</button></div></form>`;
+  if (tab === "policies") return `<form class="admin-form" data-admin-create="policies"><label>Name<input name="name" required></label><label>Effect<select name="effect"><option>deny</option><option>allow</option></select></label><label>Operation<input name="operation" value="server_run" required></label><label>Risk<select name="risk"><option>read</option><option>change</option><option>destructive</option></select></label><label>Actor scope<input name="actorScope" value="*"></label><label>Server scope<input name="serverScope" value="*"></label><label class="wide">Allowed executable<input name="executable"></label><label class="wide"><span class="check-row"><input name="approvalRequired" type="checkbox" checked> Human approval required</span></label><div class="wide"><button class="button button-primary">Create policy</button></div></form>`;
+  if (tab === "monitors") return `<form class="admin-form" data-admin-create="monitors"><label>Name<input name="name" required></label><label>Server ID<input name="targetId" type="number" min="1" required></label><label>Schedule<select name="scheduleKind"><option value="interval">Interval</option><option value="cron">Cron</option></select></label><label>Value<input name="scheduleValue" value="60s" required></label><label>Timezone<input name="timezone" value="UTC"></label><label>Timeout seconds<input name="timeoutSeconds" type="number" min="1" max="300" value="30"></label><div class="wide"><button class="button button-primary">Create monitor</button></div></form>`;
+  if (tab === "jobs") return `<form class="admin-form" data-admin-create="jobs"><label>Name<input name="name" required></label><label>Server ID<input name="serverId" type="number" min="1" required></label><label>Type<select name="jobType"><option value="health_check">Health check</option><option value="command">Structured command</option></select></label><label>Executable<input name="executable" placeholder="/usr/bin/systemctl"></label><label class="wide">Arguments<input name="arguments" placeholder="is-active nginx.service"></label><div class="wide"><button class="button button-primary">Submit durable job</button></div></form>`;
+  if (tab === "alertRules") return `<form class="admin-form" data-admin-create="alertRule"><label>Name<input name="name" required></label><label>Kind<select name="kind"><option value="failures">Repeated failures</option><option value="state_change">State change</option><option value="latency">Latency</option><option value="disk">Disk usage</option></select></label><label>Monitor ID<input name="monitorId" type="number" min="1" required></label><label>Threshold<input name="threshold" type="number" step="any" value="1"></label><label>Failure count<input name="failureCount" type="number" min="1" value="1"></label><div class="wide"><button class="button button-primary">Create alert rule</button></div></form>`;
+  if (tab === "webhooks") return `<form class="admin-form" data-admin-create="webhook"><label>Name<input name="name" required></label><label>Destination<select name="type"><option value="generic">Generic signed webhook</option><option value="slack">Slack incoming webhook</option></select></label><label>HTTPS URL<input name="url" type="url" required></label><label class="wide">Signing secret<input name="secret" type="password" required autocomplete="new-password"></label><div class="wide"><button class="button button-primary">Add alert destination</button></div></form>`;
+  return "";
+}
+
+function adminItems(tab, data) {
+  const keys = { users:"users",tokens:"tokens",oauth:"clients",roles:"roles",groups:"groups",profiles:"profiles",policies:"policies",approvals:"approvals",monitors:"monitors",jobs:"jobs",alertRules:"rules",alerts:"alerts",webhooks:"webhooks",audit:"events" };
+  return data?.[keys[tab]] || [];
+}
+
+function renderAdministration() {
+  const tab = state.administration.tab, items = adminItems(tab, state.administration.data);
+  const cards = items.map(item => {
+    const title = item.username || item.name || item.summary || item.action || `${tab.slice(0,-1) || "item"} #${item.id}`;
+    const safe = JSON.stringify(item, null, 2);
+    const approval = tab === "approvals" && item.status === "pending" && can("operations.approve") ? `<button class="button button-primary" data-approval-decision="approve" data-id="${item.id}">Approve</button> <button class="button button-quiet" data-approval-decision="deny" data-id="${item.id}">Deny</button>` : "";
+    const revoke = tab === "tokens" && !item.revokedAt ? `<button class="button button-primary" data-rotate-token="${item.id}">Rotate</button> <button class="button button-quiet" data-revoke-token="${item.id}">Revoke</button>` : "";
+    const oauthRevoke = tab === "oauth" && !item.revokedAt ? `<button class="button button-quiet" data-revoke-oauth="${escapeHTML(item.clientId)}">Revoke client and tokens</button>` : "";
+    const runs = tab === "jobs" ? `<button class="button button-quiet" data-job-runs="${item.id}">View runs</button><button class="button button-quiet" data-job-version="${item.id}">New immutable version</button>` : "";
+    const editable = ["users","roles","groups","policies","monitors","alertRules","webhooks"].includes(tab) && !(tab === "roles" && item.builtin) ? `<button class="button button-quiet" data-admin-edit="${item.id}">Edit</button>` : "";
+    const removable = ["roles","groups","profiles","policies","monitors","alertRules","webhooks"].includes(tab) && !(tab === "roles" && item.builtin) ? `<button class="button button-danger" data-admin-delete="${item.id}">Delete</button>` : "";
+    return `<article class="admin-card"><h3>${escapeHTML(title)}</h3><pre>${escapeHTML(safe)}</pre>${approval}${revoke}${oauthRevoke}${runs}${editable}${removable}<div data-job-run-list="${item.id}"></div></article>`;
+  }).join("");
+  const more = state.administration.data?.more ? `<button class="button button-quiet" data-admin-more="${state.administration.data.nextCursor}">Load more</button>` : "";
+  administrationContent.innerHTML = `${administrationForm(tab)}<div class="admin-toolbar"><strong>${items.length} ${escapeHTML(tab)}</strong><span class="subtle">Results are permission-filtered and cursor-paginated.</span>${more}</div><div class="admin-grid">${cards || `<div class="details-state">No ${escapeHTML(tab)} found.</div>`}</div>`;
+}
+
+async function loadAdministration(tab = state.administration.tab, cursor = 0, append = false) {
+  state.administration.tab = tab;
+  administrationDialog.querySelectorAll("[data-admin-tab]").forEach(button => button.classList.toggle("active", button.dataset.adminTab === tab));
+  administrationContent.innerHTML = `<div class="details-state"><span class="spinner"></span> Loading ${escapeHTML(tab)}&hellip;</div>`;
+  try {
+    const separator = administrationEndpoints[tab].includes("?") ? "&" : "?";
+    const next = await api(`${administrationEndpoints[tab]}${cursor ? `${separator}cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (append) {
+      const key = { users:"users",tokens:"tokens",oauth:"clients",roles:"roles",groups:"groups",profiles:"profiles",policies:"policies",approvals:"approvals",monitors:"monitors",jobs:"jobs",alertRules:"rules",alerts:"alerts",webhooks:"webhooks",audit:"events" }[tab];
+      next[key] = [...adminItems(tab, state.administration.data), ...(next[key] || [])];
+    }
+    state.administration.data = next;
+    renderAdministration();
+  }
+  catch (error) { administrationContent.innerHTML = detailError(error); }
+}
+
+function csv(value) { return String(value || "").split(",").map(item => item.trim()).filter(Boolean); }
+function ids(value) { return csv(value).map(Number).filter(value => Number.isInteger(value) && value > 0); }
+
+async function submitAdministrationForm(form) {
+  const values = Object.fromEntries(new FormData(form)); const kind = form.dataset.adminCreate;
+  let path, body;
+  if (kind === "users") { path="/api/users"; body={username:values.username,displayName:values.displayName,password:values.password,role:values.role}; }
+  if (kind === "tokens") { path="/api/tokens"; body={name:values.name,expiresInDays:Number(values.expiresInDays),permissions:csv(values.permissions),serverIds:ids(values.serverIds),sourceCidrs:csv(values.sourceCidrs),maxConcurrency:4}; }
+  if (kind === "roles") { path="/api/roles"; body={name:values.name,description:values.description,permissions:csv(values.permissions)}; }
+  if (kind === "groups") { path="/api/server-groups"; body={name:values.name,description:values.description,serverIds:ids(values.serverIds)}; }
+  if (kind === "profiles") { path="/api/credential-profiles"; body={name:values.name,description:values.description,authType:values.authType,sourceType:values.sourceType,sourceRef:values.sourceRef,password:values.password,privateKey:values.privateKey,certificate:values.certificate,keyPassphrase:values.keyPassphrase}; }
+  if (kind === "policies") { path="/api/policies"; body={name:values.name,effect:values.effect,operation:values.operation,risk:values.risk,actorScope:values.actorScope,serverScope:values.serverScope,executable:values.executable,approvalRequired:form.elements.approvalRequired.checked}; }
+  if (kind === "monitors") { path="/api/monitors"; body={name:values.name,targetType:"server",targetId:Number(values.targetId),scheduleKind:values.scheduleKind,scheduleValue:values.scheduleValue,timezone:values.timezone,timeoutSeconds:Number(values.timeoutSeconds)}; }
+  if (kind === "jobs") { path="/api/jobs"; body={name:values.name,jobType:values.jobType,serverId:Number(values.serverId),spec:{executable:values.executable,arguments:String(values.arguments||"").split(/\s+/).filter(Boolean),timeoutSeconds:60,maxRetries:0,risk:values.jobType==="health_check"?"read":"change"}}; }
+  if (kind === "alertRule") { path="/api/alert-rules"; body={name:values.name,monitorId:Number(values.monitorId),kind:values.kind,threshold:Number(values.threshold),failureCount:Number(values.failureCount)}; }
+  if (kind === "webhook") { path="/api/webhooks"; body={name:values.name,type:values.type,url:values.url,secret:values.secret}; }
+  try { const result=await api(path,{method:"POST",body:JSON.stringify(body)}); form.reset(); if(result?.secret) window.prompt("Copy this token now. It will not be shown again:",result.secret); notify(`${kind} created`); await loadAdministration(); }
+  catch(error){ notify(error.message,true); }
+  finally { for (const name of ["password","privateKey","certificate","keyPassphrase","secret"]) if(form.elements[name]) form.elements[name].value=""; }
+}
+async function editAdministrationItem(id) {
+  const tab = state.administration.tab;
+  const item = adminItems(tab, state.administration.data).find(candidate => candidate.id === id);
+  if (!item) return;
+  const editable = tab === "users" ? {revision:item.revision,displayName:item.displayName,enabled:item.enabled,roles:item.roles,password:""} :
+    tab === "roles" ? {name:item.name,description:item.description,permissions:item.permissions} :
+    tab === "groups" ? {revision:item.revision,name:item.name,description:item.description,serverIds:item.serverIds} :
+    tab === "policies" ? {revision:item.revision,policy:item} :
+    tab === "monitors" ? {revision:item.revision,monitor:item} :
+    tab === "alertRules" ? item :
+    tab === "webhooks" ? {revision:item.revision,name:item.name,type:item.type,url:item.url,enabled:item.enabled,secret:""} : null;
+  if (!editable) return;
+  const raw = window.prompt("Edit the bounded JSON fields. Leave secret/password empty to retain it.", JSON.stringify(editable, null, 2));
+  if (!raw) return;
+  try {
+    const body = JSON.parse(raw);
+    const paths = {users:"users",roles:"roles",groups:"server-groups",policies:"policies",monitors:"monitors",alertRules:"alert-rules",webhooks:"webhooks"};
+    await api("/api/" + paths[tab] + "/" + id, {method:"PUT", body:JSON.stringify(body)});
+    if (body.password) body.password = "";
+    if (body.secret) body.secret = "";
+    await loadAdministration();
+    notify(tab.slice(0,-1) + " updated");
+  } catch (error) { notify(error.message, true); }
+}
 $("#add-server").addEventListener("click", () => openForm());
+$("#open-administration").addEventListener("click", () => { administrationDialog.showModal(); loadAdministration("users"); });
+administrationDialog.addEventListener("click", event => {
+  if (event.target.closest("[data-admin-close]")) { administrationDialog.close(); return; }
+  const tab=event.target.closest("[data-admin-tab]"); if(tab){loadAdministration(tab.dataset.adminTab);return;}
+  if(event.target.closest("[data-admin-refresh]")){loadAdministration();return;}
+  const more=event.target.closest("[data-admin-more]");if(more){loadAdministration(state.administration.tab,Number(more.dataset.adminMore),true);return;}
+  const decision=event.target.closest("[data-approval-decision]");if(decision){api(`/api/approvals/${decision.dataset.id}/decision`,{method:"POST",body:JSON.stringify({decision:decision.dataset.approvalDecision,comment:"Admin console decision"})}).then(()=>loadAdministration()).catch(error=>notify(error.message,true));return;}
+  const revoke=event.target.closest("[data-revoke-token]");if(revoke){api(`/api/tokens/${revoke.dataset.revokeToken}`,{method:"DELETE"}).then(()=>loadAdministration()).catch(error=>notify(error.message,true));}
+  const rotate=event.target.closest("[data-rotate-token]");if(rotate){api(`/api/tokens/${rotate.dataset.rotateToken}/rotate`,{method:"POST",body:"{}"}).then(result=>{window.prompt("Copy this replacement token now. It will not be shown again:",result.secret);return loadAdministration();}).catch(error=>notify(error.message,true));}
+  const oauth=event.target.closest("[data-revoke-oauth]");if(oauth){api(`/api/oauth-clients/${encodeURIComponent(oauth.dataset.revokeOauth)}`,{method:"DELETE"}).then(()=>loadAdministration()).catch(error=>notify(error.message,true));}
+  const runs=event.target.closest("[data-job-runs]");if(runs){const host=administrationContent.querySelector(`[data-job-run-list="${runs.dataset.jobRuns}"]`);host.innerHTML='<span class="spinner"></span>';api(`/api/jobs/${runs.dataset.jobRuns}/runs?limit=100`).then(result=>{host.innerHTML=(result.runs||[]).map(run=>`<button class="button button-quiet" data-job-run="${run.id}">#${run.id} ${escapeHTML(run.status)}</button>`).join(' ')||'<p class="subtle">No runs.</p>';}).catch(error=>{host.innerHTML=detailError(error);});return;}
+  const version=event.target.closest("[data-job-version]");if(version){const item=adminItems("jobs",state.administration.data).find(job=>job.id===Number(version.dataset.jobVersion));const raw=window.prompt("Create a new immutable job version.",JSON.stringify({spec:{executable:"",arguments:[],timeoutSeconds:60,maxRetries:0,risk:"read"},controls:{canaryCount:0,batchSize:1,stopOnFailure:true},approvalId:0},null,2));if(raw)api("/api/jobs/"+item.id+"/versions",{method:"POST",headers:{"If-Match":"\""+item.revision+"\""},body:raw}).then(()=>loadAdministration()).catch(error=>notify(error.message,true));return;}
+  const run=event.target.closest("[data-job-run]");if(run){api(`/api/job-runs/${run.dataset.jobRun}?output=1`).then(result=>{const safe={...result,stdout:result.stdout||"",stderr:result.stderr||""};window.alert(JSON.stringify(safe,null,2));}).catch(error=>notify(error.message,true));}
+  const remove=event.target.closest("[data-admin-delete]");if(remove){const paths={roles:"roles",groups:"server-groups",profiles:"credential-profiles",policies:"policies",monitors:"monitors",alertRules:"alert-rules",webhooks:"webhooks"};if(window.confirm(`Delete this ${state.administration.tab.slice(0,-1)}?`))api(`/api/${paths[state.administration.tab]}/${remove.dataset.adminDelete}`,{method:"DELETE"}).then(()=>loadAdministration()).catch(error=>notify(error.message,true));return;}
+  const edit=event.target.closest("[data-admin-edit]");if(edit){editAdministrationItem(Number(edit.dataset.adminEdit));return;}
+});
+administrationDialog.addEventListener("submit",event=>{const adminForm=event.target.closest("[data-admin-create]");if(!adminForm)return;event.preventDefault();submitAdministrationForm(adminForm);});
+administrationDialog.addEventListener("close",()=>{administrationContent.innerHTML="";state.administration.data=null;});
 $("#empty-add").addEventListener("click", () => openForm());
 $("#refresh").addEventListener("click", () => load());
 $("#search").addEventListener("input", event => { state.query = event.target.value.trim(); renderServers(); });

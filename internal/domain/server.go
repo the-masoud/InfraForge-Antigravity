@@ -5,6 +5,8 @@ import "time"
 const (
 	AuthPassword   = "password"
 	AuthPrivateKey = "private_key"
+	AuthSSHAgent   = "ssh_agent"
+	AuthSSHCert    = "ssh_certificate"
 )
 
 type Server struct {
@@ -31,6 +33,7 @@ type ServerSecret struct {
 	Server
 	Credential    string
 	KeyPassphrase string
+	Certificate   string
 }
 
 type ServerInput struct {

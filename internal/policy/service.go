@@ -128,6 +128,26 @@ func (s *Service) Authorize(
 	return decision, nil
 }
 
+// AuthorizeScheduled validates and binds an approval without consuming a run.
+// The scheduler consumes the bounded allowance only when it enqueues a run.
+func (s *Service) AuthorizeScheduled(ctx context.Context, actor domain.Actor, operation Operation, approvalID int64) (Decision, error) {
+	decision, err := s.Evaluate(ctx, actor, operation)
+	if err != nil {
+		return decision, err
+	}
+	if operation.Risk == "read" && !decision.ApprovalRequired {
+		return decision, nil
+	}
+	if approvalID < 1 {
+		return decision, ErrApprovalRequired
+	}
+	approval, err := s.store.GetApproval(ctx, approvalID)
+	if err != nil || approval.Status != "approved" || approval.PayloadDigest != decision.Digest || approval.ServerScope != strconv.FormatInt(operation.ServerID, 10) || !approval.ExpiresAt.After(time.Now().UTC()) || approval.UsedRuns >= approval.MaxRuns {
+		return decision, errors.New("approval is invalid, expired, consumed, or bound to a different payload")
+	}
+	return decision, nil
+}
+
 func (s *Service) RequestApproval(
 	ctx context.Context,
 	actor domain.Actor,

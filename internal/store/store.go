@@ -260,7 +260,11 @@ func (s *Store) GetServerByName(ctx context.Context, name string) (domain.Server
 	row := s.db.QueryRowContext(ctx, `
 		SELECT `+serverColumns+`, credential_ciphertext, passphrase_ciphertext
 		FROM servers WHERE name = ? COLLATE NOCASE AND archived_at IS NULL`, strings.TrimSpace(name))
-	return s.scanSecret(row)
+	secret, err := s.scanSecret(row)
+	if err != nil {
+		return domain.ServerSecret{}, err
+	}
+	return s.applyCredentialProfile(ctx, secret)
 }
 
 func (s *Store) GetServerSecret(ctx context.Context, id int64) (domain.ServerSecret, error) {
@@ -271,7 +275,22 @@ func (s *Store) getServerSecret(ctx context.Context, id int64) (domain.ServerSec
 	row := s.db.QueryRowContext(ctx, `
 		SELECT `+serverColumns+`, credential_ciphertext, passphrase_ciphertext
 		FROM servers WHERE id = ? AND archived_at IS NULL`, id)
-	return s.scanSecret(row)
+	secret, err := s.scanSecret(row)
+	if err != nil {
+		return domain.ServerSecret{}, err
+	}
+	return s.applyCredentialProfile(ctx, secret)
+}
+
+func (s *Store) applyCredentialProfile(ctx context.Context, secret domain.ServerSecret) (domain.ServerSecret, error) {
+	authType, credential, passphrase, certificate, found, err := s.credentialProfileSecret(ctx, secret.ID)
+	if err != nil {
+		return domain.ServerSecret{}, err
+	}
+	if found {
+		secret.AuthType, secret.Credential, secret.KeyPassphrase, secret.Certificate = authType, credential, passphrase, certificate
+	}
+	return secret, nil
 }
 
 func (s *Store) scanSecret(row interface{ Scan(...any) error }) (domain.ServerSecret, error) {
@@ -452,6 +471,38 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]domain.AuditEvent, 
 		events = append(events, event)
 	}
 	return events, rows.Err()
+}
+
+func (s *Store) ListAuditPage(ctx context.Context, cursor int64, limit int) ([]domain.AuditEvent, bool, error) {
+	ids, more, err := descendingPageIDs(ctx, s.db, "audit_events", "1=1", nil, cursor, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	events := make([]domain.AuditEvent, 0, len(ids))
+	for _, id := range ids {
+		var event domain.AuditEvent
+		var serverID, actorID, approvalID sql.NullInt64
+		var created string
+		err := s.db.QueryRowContext(ctx, `SELECT id,server_id,action,status,summary,created_at,actor_type,actor_id,request_id,source_ip,policy_decision,approval_id,payload_digest,outcome FROM audit_events WHERE id=?`, id).Scan(&event.ID, &serverID, &event.Action, &event.Status, &event.Summary, &created, &event.ActorType, &actorID, &event.RequestID, &event.SourceIP, &event.PolicyDecision, &approvalID, &event.PayloadDigest, &event.Outcome)
+		if err != nil {
+			return nil, false, err
+		}
+		if serverID.Valid {
+			value := serverID.Int64
+			event.ServerID = &value
+		}
+		if actorID.Valid {
+			value := actorID.Int64
+			event.ActorID = &value
+		}
+		if approvalID.Valid {
+			value := approvalID.Int64
+			event.ApprovalID = &value
+		}
+		event.CreatedAt = parseTime(created)
+		events = append(events, event)
+	}
+	return events, more, nil
 }
 
 func formatTime(value time.Time) string {

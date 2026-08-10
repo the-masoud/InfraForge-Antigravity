@@ -79,6 +79,40 @@ func (s *Store) GetMonitor(ctx context.Context, id int64) (domain.Monitor, error
 	return item, nil
 }
 
+func (s *Store) UpdateMonitor(ctx context.Context, id, revision int64, input domain.Monitor) (domain.Monitor, error) {
+	if id < 1 || revision < 1 {
+		return domain.Monitor{}, errors.New("monitor ID and revision are required")
+	}
+	if input.Timezone == "" {
+		input.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(input.Timezone); err != nil {
+		return domain.Monitor{}, errors.New("timezone must be a valid IANA timezone")
+	}
+	next, err := nextSchedule(input.ScheduleKind, input.ScheduleValue, input.Timezone, time.Now().UTC())
+	if err != nil {
+		return domain.Monitor{}, err
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE monitors SET name=?,schedule_kind=?,schedule_value=?,timezone=?,timeout_seconds=?,enabled=?,next_run_at=?,updated_at=?,revision=revision+1 WHERE id=? AND revision=?`, strings.TrimSpace(input.Name), input.ScheduleKind, input.ScheduleValue, input.Timezone, input.TimeoutSeconds, input.Enabled, formatTime(next), formatTime(time.Now().UTC()), id, revision)
+	if err != nil {
+		return domain.Monitor{}, err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return domain.Monitor{}, ErrConflict
+	}
+	return s.GetMonitor(ctx, id)
+}
+func (s *Store) DeleteMonitor(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM monitors WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) ListMonitors(ctx context.Context, limit int) ([]domain.Monitor, error) {
 	if limit < 1 || limit > 200 {
 		limit = 50

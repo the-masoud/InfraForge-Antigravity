@@ -50,7 +50,7 @@ and MCP access.
 
 ## 2. Current implementation status
 
-The current application version is `0.2.0`. The SQLite schema version is `5`.
+The current development application version is `0.4.0` (Phase 4). The SQLite schema version is `10`.
 
 ### Implemented
 
@@ -69,7 +69,7 @@ The current application version is `0.2.0`. The SQLite schema version is `5`.
   throttling, CSP, COOP, CORP, and production HSTS.
 - Built-in administrator, operator, viewer, and auditor roles.
 - Scoped, expiring, revocable service tokens stored only as SHA-256 hashes.
-- OAuth authorization-code and PKCE foundations for interactive MCP clients.
+- OAuth authorization-code/PKCE, consent, refresh rotation, revocation, and dynamic client registration for interactive MCP clients.
 - Encrypted SSH passwords, private keys, key passphrases, webhook secrets, and
   retained job output.
 - Case-insensitive unique server names.
@@ -103,8 +103,9 @@ The current application version is `0.2.0`. The SQLite schema version is `5`.
 ### Deliberately disabled or limited
 
 - MFA/2FA is disabled. The login UI accepts only username and password.
-- Automatic schedules are limited to read-only work. Mutating scheduled jobs
-  are rejected even if a policy exists.
+- Scheduled mutations are limited to one explicit server and require an
+  approved immutable version with bounded expiry and run count. Group jobs
+  remain read-only.
 - `server_exec` is retained only as a break-glass tool. Normal automation
   should use `server_run`.
 - Reverse database migrations are not supported. Rollback means restoring a
@@ -112,22 +113,16 @@ The current application version is `0.2.0`. The SQLite schema version is `5`.
 
 ### Foundations present but not complete
 
-- Custom-role and server-group tables exist, but full CRUD services and UI are
-  not complete.
-- Monitor and job storage models contain group-target fields, but group
-  expansion is not enabled.
-- User, token, policy, alert-rule, and webhook APIs exist, but the current web
-  UI mainly presents server CRUD plus monitoring/job/approval summaries.
-- OAuth access and refresh tokens are stored, but refresh-token grant handling
-  is not complete.
-- Most list endpoints accept bounded limits; only monitoring history currently
-  implements cursor pagination.
-- Automated authenticated browser tests are not yet part of CI. The current UI
-  was validated manually through the running application.
-- Password rotation/reset and account recovery commands are still needed.
-- SMTP and chat-specific alerts, reusable credential profiles, SSH agents,
-  SSH CAs, external secret managers, playbooks, canary rollouts, and HA are
-  future work.
+- Generic signed webhooks and Slack destinations are supported; SMTP and other
+  chat-specific adapters remain future integrations.
+- Credential profiles support encrypted values, protected files/environment
+  references, SSH agents, and OpenSSH user certificates. Cloud-vendor secret
+  manager SDK adapters remain future integrations behind the same profile
+  boundary.
+- Group mutations, multi-step playbooks, high availability, OIDC federation,
+  SCIM, and reverse migrations remain intentionally out of scope.
+- Authenticated management workflows have embedded asset and API/store tests;
+  a full cross-browser Playwright matrix remains a future CI enhancement.
 
 ## 3. Architecture
 
@@ -234,7 +229,7 @@ InfraForge/
 go mod download
 go test ./...
 go vet ./...
-go build -trimpath -ldflags "-s -w -X main.version=0.2.0" `
+go build -trimpath -ldflags "-s -w -X main.version=0.4.0" `
   -o dist\infraforge.exe .\cmd\infraforge
 ```
 
@@ -245,7 +240,7 @@ go mod download
 go test ./...
 go vet ./...
 CGO_ENABLED=0 go build -trimpath \
-  -ldflags "-s -w -X main.version=0.2.0" \
+  -ldflags "-s -w -X main.version=0.4.0" \
   -o dist/infraforge ./cmd/infraforge
 ```
 
@@ -961,8 +956,10 @@ should use OAuth.
 Claude's official remote-connector guidance:
 [Getting Started with Custom Connectors Using Remote MCP](https://support.anthropic.com/en/articles/11175166-about-custom-integrations-using-remote-mcp).
 
-InfraForge's OAuth refresh grant still needs completion before production
-Claude connector compatibility should be considered complete.
+InfraForge implements PKCE, interactive consent, refresh rotation, and
+revocation. Production compatibility still depends on the chosen client's MCP
+and OAuth behavior, so validate each client against a restricted staging URL
+before authorizing operational scopes.
 
 ## 21. Connecting ChatGPT
 
@@ -1562,7 +1559,12 @@ Still needed:
 - Raised the minimum Go toolchain to patched Go `1.25.12`.
 - Disabled MFA and changed the dashboard to username/password-only login.
 
-## 29. Recommended next development plan
+## 29. Phase 4 completed development plan
+
+The priorities below were the post-Phase-3 roadmap and are implemented by
+Phase 4. Provider-specific cloud secret-manager SDKs, SMTP/additional chat
+destinations, and a Playwright browser matrix remain explicit integrations,
+not gaps in the secured generic interfaces delivered here.
 
 ### Priority 1: finish the administration UI
 
@@ -1618,6 +1620,59 @@ Authenticated routes:
 - `GET /api/servers/{id}/inventory/packages?after=&limit=` — cursor-paginated installed-package inventory.
 
 The embedded server details UI shows discovery outcome, persisted system/hardware knowledge, searchable and paginated service/package inventories, and evidence-backed recommendations. Persistent log intelligence, vendor-specific AI/model integration, inferred infrastructure relationships, recurring discovery scheduling, and controlled action execution remain later phases behind their existing contracts.
+
+## 30.1 Phase 4 operations and administration
+
+Phase 4 closes the repository roadmap in section 29 without changing the
+Phase 3 intelligence boundary. Migration `0010_phase4_operations` is additive
+and provides OAuth consent/refresh lifecycle data, reusable credential
+profiles, immutable job target snapshots, canary/batch execution controls,
+bounded scheduled approvals, run execution identities, alert destination
+types, and indexes for cursor-paginated management collections.
+
+The Administration dialog now exposes users, password reset/account state,
+service tokens, OAuth clients, custom roles, server groups, credential
+profiles, policies, approvals, monitors, immutable jobs and run output, alert
+rules/events, alert destinations, and audit history. Every management endpoint
+repeats permission checks server-side; UI visibility is not an authorization
+boundary. Large collections use numeric cursors and enforced limits.
+
+Group jobs expand to an immutable enabled-server snapshot. Group execution is
+read-only. A scheduled mutating version is accepted only for one explicit
+server when its approval is valid, unexpired, payload-bound, and has remaining
+uses. Canary and later batches are serialized, and `stop_on_failure` cancels
+unstarted later batches. Creating a new version never edits historical job
+versions or target snapshots.
+
+OAuth supports S256 PKCE, explicit consent, single-use authorization codes,
+single-use rotating refresh tokens, revocation, client revocation, registered
+redirect validation before consent/redirect, and protected-resource metadata.
+Use HTTPS redirect URIs except for loopback-native clients.
+
+Credential profiles can resolve material from the encrypted SQLite vault, an
+`INFRAFORGE_SECRET_*` environment reference, a protected absolute file, the
+process SSH agent, or an encrypted OpenSSH user certificate/private-key pair.
+External sources are resolved only when an assigned server is used and are
+never returned by the API. SSH host-key pinning and target CIDR policy remain
+mandatory for every authentication source.
+
+Offline key rotation is:
+
+```text
+infraforge key rotate --new-key-file C:\protected\replacement.key --data-dir C:\ProgramData\InfraForge
+```
+
+Stop InfraForge first. The command refuses pending migrations, creates and
+integrity-verifies a database backup, atomically re-encrypts every registered
+encrypted column, and retains the backup. Install the replacement key before
+the next start and retain the old key until application and restore validation
+finish. Never store a production key inside the database or its backup.
+
+Release automation builds deterministic Windows/Linux binaries with SHA-256
+checksums, CycloneDX SBOMs, and provenance attestations. It also runs migration
+and restore drills. See [Phase 4 operations](docs/phase4-operations.md) for the
+API inventory, deployment checklist, credential-source limits, recovery steps,
+and remaining deliberate deferrals.
 
 ## 31. Rules for future contributors and AI agents
 

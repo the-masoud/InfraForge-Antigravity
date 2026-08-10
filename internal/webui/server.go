@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -125,7 +126,9 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.oauthAuthorizationServer)
 	mux.HandleFunc("POST /oauth/register", s.oauthRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.oauthAuthorize)
+	mux.HandleFunc("POST /oauth/authorize", s.oauthAuthorizeConsent)
 	mux.HandleFunc("POST /oauth/token", s.oauthToken)
+	mux.HandleFunc("POST /oauth/revoke", s.oauthRevoke)
 	mux.Handle("POST /mcp", mcpHandler)
 	mux.Handle("GET /mcp", mcpHandler)
 	mux.Handle("DELETE /mcp", mcpHandler)
@@ -148,26 +151,55 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/audit", s.listAudit)
 	mux.HandleFunc("GET /api/users", s.listUsers)
 	mux.HandleFunc("POST /api/users", s.createUser)
+	mux.HandleFunc("PUT /api/users/{id}", s.updateUser)
+	mux.HandleFunc("GET /api/roles", s.listRoles)
+	mux.HandleFunc("POST /api/roles", s.createRole)
+	mux.HandleFunc("PUT /api/roles/{id}", s.updateRole)
+	mux.HandleFunc("DELETE /api/roles/{id}", s.deleteRole)
+	mux.HandleFunc("GET /api/permissions", s.listPermissions)
+	mux.HandleFunc("GET /api/server-groups", s.listServerGroups)
+	mux.HandleFunc("POST /api/server-groups", s.createServerGroup)
+	mux.HandleFunc("PUT /api/server-groups/{id}", s.updateServerGroup)
+	mux.HandleFunc("DELETE /api/server-groups/{id}", s.deleteServerGroup)
+	mux.HandleFunc("GET /api/credential-profiles", s.listCredentialProfiles)
+	mux.HandleFunc("POST /api/credential-profiles", s.createCredentialProfile)
+	mux.HandleFunc("DELETE /api/credential-profiles/{id}", s.deleteCredentialProfile)
+	mux.HandleFunc("PUT /api/servers/{id}/credential-profile", s.assignCredentialProfile)
+	mux.HandleFunc("GET /api/oauth-clients", s.listOAuthClients)
+	mux.HandleFunc("DELETE /api/oauth-clients/{id}", s.revokeOAuthClient)
 	mux.HandleFunc("GET /api/tokens", s.listTokens)
 	mux.HandleFunc("POST /api/tokens", s.createToken)
 	mux.HandleFunc("DELETE /api/tokens/{id}", s.revokeToken)
+	mux.HandleFunc("POST /api/tokens/{id}/rotate", s.rotateToken)
 	mux.HandleFunc("GET /api/policies", s.listPolicies)
 	mux.HandleFunc("POST /api/policies", s.createPolicy)
+	mux.HandleFunc("PUT /api/policies/{id}", s.updatePolicy)
+	mux.HandleFunc("DELETE /api/policies/{id}", s.deletePolicy)
 	mux.HandleFunc("GET /api/approvals", s.listApprovals)
 	mux.HandleFunc("POST /api/approvals", s.requestApproval)
 	mux.HandleFunc("POST /api/approvals/{id}/decision", s.decideApproval)
 	mux.HandleFunc("GET /api/monitors", s.listMonitors)
 	mux.HandleFunc("POST /api/monitors", s.createMonitor)
 	mux.HandleFunc("GET /api/monitors/{id}", s.getMonitor)
+	mux.HandleFunc("PUT /api/monitors/{id}", s.updateMonitor)
+	mux.HandleFunc("DELETE /api/monitors/{id}", s.deleteMonitor)
 	mux.HandleFunc("GET /api/servers/{id}/history", s.monitorHistory)
 	mux.HandleFunc("GET /api/servers/{id}/metrics", s.serverMetrics)
 	mux.HandleFunc("GET /api/jobs", s.listJobs)
 	mux.HandleFunc("POST /api/jobs", s.submitJob)
+	mux.HandleFunc("POST /api/jobs/{id}/versions", s.createJobVersion)
+	mux.HandleFunc("GET /api/jobs/{id}/runs", s.listJobRuns)
 	mux.HandleFunc("GET /api/job-runs/{id}", s.getJobRun)
 	mux.HandleFunc("POST /api/job-runs/{id}/cancel", s.cancelJobRun)
 	mux.HandleFunc("GET /api/alerts", s.listAlerts)
 	mux.HandleFunc("POST /api/alert-rules", s.createAlertRule)
+	mux.HandleFunc("GET /api/alert-rules", s.listAlertRules)
+	mux.HandleFunc("PUT /api/alert-rules/{id}", s.updateAlertRule)
+	mux.HandleFunc("DELETE /api/alert-rules/{id}", s.deleteAlertRule)
 	mux.HandleFunc("POST /api/webhooks", s.createWebhook)
+	mux.HandleFunc("GET /api/webhooks", s.listWebhooks)
+	mux.HandleFunc("PUT /api/webhooks/{id}", s.updateWebhook)
+	mux.HandleFunc("DELETE /api/webhooks/{id}", s.deleteWebhook)
 
 	webFS, err := fs.Sub(assets, "web")
 	if err != nil {
@@ -292,9 +324,10 @@ func (s *Server) oauthAuthorizationServer(w http.ResponseWriter, _ *http.Request
 		"issuer":                                s.externalURL,
 		"authorization_endpoint":                s.externalURL + "/oauth/authorize",
 		"token_endpoint":                        s.externalURL + "/oauth/token",
+		"revocation_endpoint":                   s.externalURL + "/oauth/revoke",
 		"registration_endpoint":                 s.externalURL + "/oauth/register",
 		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
 	})
@@ -346,9 +379,79 @@ func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
 		return
 	}
-	code, err := s.identity.AuthorizeOAuth(r.Context(), actor, query.Get("client_id"),
-		query.Get("redirect_uri"), query.Get("code_challenge"), query.Get("code_challenge_method"),
-		query.Get("scope"))
+	if _, err := s.identity.ValidateOAuthAuthorization(r.Context(), actor, query.Get("client_id"), query.Get("redirect_uri"), query.Get("code_challenge"), query.Get("code_challenge_method"), query.Get("scope")); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_authorization_request", err.Error())
+		return
+	}
+	allowed, err := s.identity.OAuthConsentAllows(r.Context(), actor, query.Get("client_id"), query.Get("scope"))
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "consent_failed", "could not verify OAuth consent")
+		return
+	}
+	if allowed {
+		s.completeOAuthAuthorization(w, r, actor, query)
+		return
+	}
+	csrfCookie, err := r.Cookie(csrfCookieName)
+	if err != nil {
+		writeAPIError(w, http.StatusForbidden, "csrf_failed", "request verification failed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Authorize InfraForge client</title><link rel="stylesheet" href="/styles.css"></head><body><main class="auth-shell"><form class="auth-card" method="post" action="/oauth/authorize"><p class="eyebrow">OAUTH CONSENT</p><h1>Authorize client</h1><p>This client requests the following bounded InfraForge permissions:</p><pre>{{.Scope}}</pre>{{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}<input type="hidden" name="csrf_token" value="{{.CSRF}}"><div class="dialog-footer"><button class="button button-quiet" name="decision" value="deny">Deny</button><button class="button button-primary" name="decision" value="approve">Authorize</button></div></form></main></body></html>`
+	tmpl := template.Must(template.New("consent").Parse(page))
+	fields := make([]map[string]string, 0, 7)
+	for _, name := range []string{"client_id", "redirect_uri", "code_challenge", "code_challenge_method", "scope", "state", "response_type"} {
+		fields = append(fields, map[string]string{"Name": name, "Value": query.Get(name)})
+	}
+	_ = tmpl.Execute(w, map[string]any{"Scope": query.Get("scope"), "CSRF": csrfCookie.Value, "Fields": fields})
+}
+
+func (s *Server) oauthAuthorizeConsent(w http.ResponseWriter, r *http.Request) {
+	actor, ok := identity.ActorFromContext(r.Context())
+	if !ok {
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", "sign in to authorize this client")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "invalid authorization request")
+		return
+	}
+	csrfHash, _ := r.Context().Value(csrfContextKey{}).(string)
+	if !identity.CSRFMatches(r.Form.Get("csrf_token"), csrfHash) {
+		writeAPIError(w, http.StatusForbidden, "csrf_failed", "request verification failed")
+		return
+	}
+	values := url.Values{}
+	for _, name := range []string{"client_id", "redirect_uri", "code_challenge", "code_challenge_method", "scope", "state", "response_type"} {
+		values.Set(name, r.Form.Get(name))
+	}
+	if values.Get("response_type") != "code" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported_response_type", "response_type must be code")
+		return
+	}
+	if _, err := s.identity.ValidateOAuthAuthorization(r.Context(), actor, values.Get("client_id"), values.Get("redirect_uri"), values.Get("code_challenge"), values.Get("code_challenge_method"), values.Get("scope")); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_authorization_request", err.Error())
+		return
+	}
+	if r.Form.Get("decision") != "approve" {
+		redirect, _ := url.Parse(values.Get("redirect_uri"))
+		query := redirect.Query()
+		query.Set("error", "access_denied")
+		query.Set("state", values.Get("state"))
+		redirect.RawQuery = query.Encode()
+		http.Redirect(w, r, redirect.String(), http.StatusFound)
+		return
+	}
+	if err := s.identity.SaveOAuthConsent(r.Context(), actor, values.Get("client_id"), values.Get("scope")); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "consent_failed", err.Error())
+		return
+	}
+	s.completeOAuthAuthorization(w, r, actor, values)
+}
+
+func (s *Server) completeOAuthAuthorization(w http.ResponseWriter, r *http.Request, actor domain.Actor, query url.Values) {
+	code, err := s.identity.AuthorizeOAuth(r.Context(), actor, query.Get("client_id"), query.Get("redirect_uri"), query.Get("code_challenge"), query.Get("code_challenge_method"), query.Get("scope"))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "authorization_failed", err.Error())
 		return
@@ -364,16 +467,25 @@ func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
+	if s.identity == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "oauth_unavailable", "OAuth is unavailable")
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request", "invalid token request")
 		return
 	}
-	if r.Form.Get("grant_type") != "authorization_code" {
-		writeAPIError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code")
+	var result identity.OAuthTokenResult
+	var err error
+	switch r.Form.Get("grant_type") {
+	case "authorization_code":
+		result, err = s.identity.ExchangeOAuthCode(r.Context(), r.Form.Get("code"), r.Form.Get("client_id"), r.Form.Get("redirect_uri"), r.Form.Get("code_verifier"))
+	case "refresh_token":
+		result, err = s.identity.RefreshOAuthToken(r.Context(), r.Form.Get("refresh_token"), r.Form.Get("client_id"))
+	default:
+		writeAPIError(w, http.StatusBadRequest, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token")
 		return
 	}
-	result, err := s.identity.ExchangeOAuthCode(r.Context(), r.Form.Get("code"),
-		r.Form.Get("client_id"), r.Form.Get("redirect_uri"), r.Form.Get("code_verifier"))
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
 		return
@@ -382,6 +494,22 @@ func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request) {
 		"access_token": result.AccessToken, "refresh_token": result.RefreshToken,
 		"token_type": "Bearer", "expires_in": result.ExpiresIn, "scope": result.Scope,
 	})
+}
+
+func (s *Server) oauthRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.identity == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "oauth_unavailable", "OAuth is unavailable")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "invalid revocation request")
+		return
+	}
+	if err := s.identity.RevokeOAuthToken(r.Context(), r.Form.Get("token")); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "revocation_failed", "token revocation failed")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func isLoopbackOAuthHost(host string) bool {
@@ -649,30 +777,74 @@ func (s *Server) checkServer(w http.ResponseWriter, r *http.Request) {
 type controlStore interface {
 	ListUsers(context.Context) ([]domain.User, error)
 	CreateUser(context.Context, string, string, string, string, bool) (domain.User, error)
+	ListUsersPage(context.Context, int64, int) ([]domain.User, bool, error)
+	UpdateUser(context.Context, int64, int64, string, bool, []string, string) (domain.User, error)
+	ListPermissions(context.Context) ([]string, error)
+	ListRolesPage(context.Context, int64, int) ([]domain.Role, bool, error)
+	CreateRole(context.Context, string, string, []string) (domain.Role, error)
+	UpdateRole(context.Context, int64, string, string, []string) (domain.Role, error)
+	DeleteRole(context.Context, int64) error
+	ListServerGroupsPage(context.Context, int64, int) ([]domain.ServerGroup, bool, error)
+	CreateServerGroup(context.Context, string, string, []int64) (domain.ServerGroup, error)
+	UpdateServerGroup(context.Context, int64, int64, string, string, []int64) (domain.ServerGroup, error)
+	DeleteServerGroup(context.Context, int64) error
+	ListCredentialProfiles(context.Context, int64, int) ([]domain.CredentialProfile, bool, error)
+	CreateCredentialProfile(context.Context, string, string, string, string, string) (domain.CredentialProfile, error)
+	CreateCredentialProfileWithSource(context.Context, string, string, string, string, string, string, string, string) (domain.CredentialProfile, error)
+	DeleteCredentialProfile(context.Context, int64) error
+	AssignCredentialProfile(context.Context, int64, int64) error
+	ListOAuthClients(context.Context, int64, int) ([]domain.OAuthClient, bool, error)
+	RevokeOAuthClient(context.Context, string) error
 	ListPolicies(context.Context) ([]domain.Policy, error)
+	ListPoliciesPage(context.Context, int64, int) ([]domain.Policy, bool, error)
 	CreatePolicy(context.Context, domain.Policy) (domain.Policy, error)
+	UpdatePolicy(context.Context, int64, int64, domain.Policy) (domain.Policy, error)
+	DeletePolicy(context.Context, int64) error
 	ListApprovals(context.Context, string, int) ([]domain.Approval, error)
+	ListApprovalsPage(context.Context, string, int64, int) ([]domain.Approval, bool, error)
 	GetApproval(context.Context, int64) (domain.Approval, error)
 	DecideApproval(context.Context, int64, domain.Actor, string, string) (domain.Approval, error)
 	ListMonitors(context.Context, int) ([]domain.Monitor, error)
+	ListMonitorsPage(context.Context, int64, int) ([]domain.Monitor, bool, error)
 	GetMonitor(context.Context, int64) (domain.Monitor, error)
 	CreateMonitor(context.Context, domain.Monitor) (domain.Monitor, error)
+	UpdateMonitor(context.Context, int64, int64, domain.Monitor) (domain.Monitor, error)
+	DeleteMonitor(context.Context, int64) error
 	MonitoringHistory(context.Context, int64, int64, int) ([]domain.MonitoringPoint, error)
 	ListMetricSamples(context.Context, int64, int64, int) ([]domain.MetricSample, error)
 	MetricSamplesBetween(context.Context, int64, time.Time, time.Time, int) ([]domain.MetricSample, error)
 	ListJobs(context.Context, int) ([]domain.Job, error)
+	GetJob(context.Context, int64) (domain.Job, error)
+	ListJobsPage(context.Context, int64, int) ([]domain.Job, bool, error)
 	SubmitJob(context.Context, domain.Actor, string, string, int64, domain.JobSpec, string) (domain.Job, domain.JobRun, error)
+	SubmitJobPlan(context.Context, domain.Actor, domain.JobPlan, string) (domain.Job, []domain.JobRun, error)
+	CreateJobVersion(context.Context, int64, int64, domain.JobSpec, domain.JobVersionControls, int64, string) (domain.Job, error)
+	ListJobRuns(context.Context, int64, int64, int) ([]domain.JobRun, bool, error)
+	GetServerGroup(context.Context, int64) (domain.ServerGroup, error)
 	ConfigureJobSchedule(context.Context, int64, string, string, string) (domain.Job, error)
 	GetJobRun(context.Context, int64, bool) (domain.JobRun, error)
 	JobRunOutput(context.Context, int64) (string, string, error)
 	CancelJobRun(context.Context, int64) error
 	ListServiceTokens(context.Context, int) ([]domain.ServiceToken, error)
+	ListServiceTokensPage(context.Context, int64, int) ([]domain.ServiceToken, bool, error)
 	CreateServiceToken(context.Context, string, string, *int64, []string, []int64, []string, int, time.Time, bool) (domain.ServiceToken, error)
 	RevokeServiceToken(context.Context, int64) error
+	RotateServiceToken(context.Context, int64, string) (domain.ServiceToken, error)
 	Metrics(context.Context) (map[string]int64, error)
 	ListAlerts(context.Context, int) ([]domain.Alert, error)
+	ListAlertsPage(context.Context, int64, int) ([]domain.Alert, bool, error)
 	CreateAlertRule(context.Context, store.AlertRule) (store.AlertRule, error)
+	ListAlertRules(context.Context, int) ([]store.AlertRule, error)
+	ListAlertRulesPage(context.Context, int64, int) ([]store.AlertRule, bool, error)
+	UpdateAlertRule(context.Context, int64, store.AlertRule) (store.AlertRule, error)
+	DeleteAlertRule(context.Context, int64) error
 	CreateWebhook(context.Context, string, string, string) (domain.Webhook, error)
+	CreateAlertDestination(context.Context, string, string, string, string) (domain.Webhook, error)
+	UpdateAlertDestination(context.Context, int64, int64, string, string, string, string, bool) (domain.Webhook, error)
+	ListWebhooks(context.Context, int) ([]domain.Webhook, error)
+	ListWebhooksPage(context.Context, int64, int) ([]domain.Webhook, bool, error)
+	DeleteWebhook(context.Context, int64) error
+	ListAuditPage(context.Context, int64, int) ([]domain.AuditEvent, bool, error)
 }
 
 func (s *Server) controls(w http.ResponseWriter) (controlStore, bool) {
@@ -691,12 +863,12 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	users, err := controls.ListUsers(r.Context())
+	users, more, err := controls.ListUsersPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "users_read_failed", "could not read users")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+	writeJSON(w, http.StatusOK, pageResponse("users", users, more))
 }
 
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
@@ -737,12 +909,12 @@ func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.ListServiceTokens(r.Context(), queryLimit(r))
+	items, more, err := controls.ListServiceTokensPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "tokens_read_failed", "could not read service tokens")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tokens": items})
+	writeJSON(w, http.StatusOK, pageResponse("tokens", items, more))
 }
 
 func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
@@ -821,12 +993,12 @@ func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.ListPolicies(r.Context())
+	items, more, err := controls.ListPoliciesPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "policies_read_failed", "could not read policies")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"policies": items})
+	writeJSON(w, http.StatusOK, pageResponse("policies", items, more))
 }
 
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
@@ -858,12 +1030,12 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	items, err := controls.ListApprovals(r.Context(), r.URL.Query().Get("status"), limit)
+	items, more, err := controls.ListApprovalsPage(r.Context(), r.URL.Query().Get("status"), adminCursor(r), limit)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "approvals_read_failed", "could not read approvals")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"approvals": items})
+	writeJSON(w, http.StatusOK, pageResponse("approvals", items, more))
 }
 
 func (s *Server) decideApproval(w http.ResponseWriter, r *http.Request) {
@@ -947,12 +1119,12 @@ func (s *Server) listMonitors(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.ListMonitors(r.Context(), queryLimit(r))
+	items, more, err := controls.ListMonitorsPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "monitors_read_failed", "could not read monitors")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"monitors": items})
+	writeJSON(w, http.StatusOK, pageResponse("monitors", items, more))
 }
 
 func (s *Server) getMonitor(w http.ResponseWriter, r *http.Request) {
@@ -1144,12 +1316,12 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.ListJobs(r.Context(), queryLimit(r))
+	items, more, err := controls.ListJobsPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "jobs_read_failed", "could not read jobs")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+	writeJSON(w, http.StatusOK, pageResponse("jobs", items, more))
 }
 
 func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
@@ -1157,20 +1329,82 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Name          string         `json:"name"`
-		JobType       string         `json:"jobType"`
-		ServerID      int64          `json:"serverId"`
-		Spec          domain.JobSpec `json:"spec"`
-		ApprovalID    int64          `json:"approvalId"`
-		ScheduleKind  string         `json:"scheduleKind"`
-		ScheduleValue string         `json:"scheduleValue"`
-		Timezone      string         `json:"timezone"`
+		Name          string                    `json:"name"`
+		JobType       string                    `json:"jobType"`
+		ServerID      int64                     `json:"serverId"`
+		Spec          domain.JobSpec            `json:"spec"`
+		ApprovalID    int64                     `json:"approvalId"`
+		ScheduleKind  string                    `json:"scheduleKind"`
+		ScheduleValue string                    `json:"scheduleValue"`
+		Timezone      string                    `json:"timezone"`
+		TargetType    string                    `json:"targetType"`
+		TargetID      int64                     `json:"targetId"`
+		Controls      domain.JobVersionControls `json:"controls"`
 	}
 	if !decodeJSON(w, r, &input) {
 		return
 	}
 	actor, _ := identity.ActorFromContext(r.Context())
-	server, err := s.store.GetServer(r.Context(), input.ServerID)
+	if input.TargetType == "" {
+		input.TargetType = "server"
+	}
+	if input.TargetID == 0 {
+		input.TargetID = input.ServerID
+	}
+	if input.TargetType == "group" {
+		if input.JobType != "health_check" && (input.JobType != "command" || input.Spec.Risk != "read") {
+			writeAPIError(w, http.StatusBadRequest, "unsafe_group_job", "group jobs are limited to health checks and explicitly read-only structured commands")
+			return
+		}
+		if s.policy == nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "policy_unavailable", "policy service is unavailable")
+			return
+		}
+		controls, ok := s.controls(w)
+		if !ok {
+			return
+		}
+		group, err := controls.GetServerGroup(r.Context(), input.TargetID)
+		if err != nil {
+			s.storeError(w, err)
+			return
+		}
+		operationName := "server_check"
+		if input.JobType == "command" {
+			operationName = "server_run"
+		}
+		var allowedCIDRs []string
+		for _, serverID := range group.ServerIDs {
+			server, err := s.store.GetServer(r.Context(), serverID)
+			if err != nil {
+				s.storeError(w, err)
+				return
+			}
+			decision, err := s.policy.Authorize(r.Context(), actor, controlpolicy.Operation{Name: operationName, ServerID: server.ID, ServerName: server.Name, Host: server.Host, Executable: input.Spec.Executable, Arguments: input.Spec.Arguments, Path: input.Spec.WorkingDirectory, Risk: "read"}, 0)
+			if err != nil {
+				writeAPIError(w, http.StatusForbidden, "policy_denied", err.Error())
+				return
+			}
+			for _, prefix := range decision.TargetCIDRs {
+				allowedCIDRs = append(allowedCIDRs, prefix.String())
+			}
+		}
+		input.Spec.Risk = "read"
+		input.Spec.TargetCIDRs = strings.Join(allowedCIDRs, ",")
+		if err := s.audit(r.Context(), auditForRequest(r, nil, "job_submit", "queued", "bounded group job queued")); err != nil {
+			writeAPIError(w, http.StatusServiceUnavailable, "audit_unavailable", "job was not queued because audit recording failed")
+			return
+		}
+		plan := domain.JobPlan{Name: input.Name, JobType: input.JobType, TargetType: "group", TargetID: input.TargetID, Spec: input.Spec, ScheduleKind: input.ScheduleKind, ScheduleValue: input.ScheduleValue, Timezone: input.Timezone, Controls: input.Controls, ApprovalID: input.ApprovalID}
+		job, runs, err := controls.SubmitJobPlan(r.Context(), actor, plan, "manual")
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "job_submit_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"job": job, "runs": runs, "jobId": job.ID})
+		return
+	}
+	server, err := s.store.GetServer(r.Context(), input.TargetID)
 	if err != nil {
 		s.storeError(w, err)
 		return
@@ -1183,10 +1417,6 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 	if risk == "" {
 		risk = "change"
 		input.Spec.Risk = risk
-	}
-	if input.ScheduleKind != "" && input.ScheduleKind != "manual" && risk != "read" {
-		writeAPIError(w, http.StatusBadRequest, "unsafe_schedule", "automatic schedules are limited to read-only jobs")
-		return
 	}
 	if err := store.ValidateSchedule(input.ScheduleKind, input.ScheduleValue, input.Timezone); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "schedule_invalid", err.Error())
@@ -1205,7 +1435,12 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 		Executable: input.Spec.Executable, Arguments: input.Spec.Arguments,
 		Path: input.Spec.WorkingDirectory, Risk: risk,
 	}
-	decision, err := s.policy.Authorize(r.Context(), actor, operation, input.ApprovalID)
+	var decision controlpolicy.Decision
+	if input.ScheduleKind != "" && input.ScheduleKind != "manual" && risk != "read" {
+		decision, err = s.policy.AuthorizeScheduled(r.Context(), actor, operation, input.ApprovalID)
+	} else {
+		decision, err = s.policy.Authorize(r.Context(), actor, operation, input.ApprovalID)
+	}
 	if err != nil {
 		code := "policy_denied"
 		status := http.StatusForbidden
@@ -1229,21 +1464,17 @@ func (s *Server) submitJob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	job, run, err := controls.SubmitJob(r.Context(), actor, input.Name, input.JobType,
-		input.ServerID, input.Spec, "manual")
+	plan := domain.JobPlan{Name: input.Name, JobType: input.JobType, TargetType: "server", TargetID: input.TargetID, Spec: input.Spec, ScheduleKind: input.ScheduleKind, ScheduleValue: input.ScheduleValue, Timezone: input.Timezone, Controls: input.Controls, ApprovalID: input.ApprovalID, ApprovalDigest: decision.Digest}
+	job, runs, err := controls.SubmitJobPlan(r.Context(), actor, plan, "manual")
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "job_submit_failed", err.Error())
 		return
 	}
-	if input.ScheduleKind != "" && input.ScheduleKind != "manual" {
-		job, err = controls.ConfigureJobSchedule(r.Context(), job.ID, input.ScheduleKind,
-			input.ScheduleValue, input.Timezone)
-		if err != nil {
-			writeAPIError(w, http.StatusBadRequest, "schedule_invalid", err.Error())
-			return
-		}
+	var run domain.JobRun
+	if len(runs) > 0 {
+		run = runs[0]
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job, "run": run, "jobId": job.ID, "runId": run.ID})
+	writeJSON(w, http.StatusAccepted, map[string]any{"job": job, "run": run, "runs": runs, "jobId": job.ID, "runId": run.ID})
 }
 
 func (s *Server) getJobRun(w http.ResponseWriter, r *http.Request) {
@@ -1302,12 +1533,12 @@ func (s *Server) listAlerts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, err := controls.ListAlerts(r.Context(), queryLimit(r))
+	items, more, err := controls.ListAlertsPage(r.Context(), adminCursor(r), queryLimit(r))
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "alerts_read_failed", "could not read alerts")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"alerts": items})
+	writeJSON(w, http.StatusOK, pageResponse("alerts", items, more))
 }
 
 func (s *Server) createAlertRule(w http.ResponseWriter, r *http.Request) {
@@ -1336,6 +1567,7 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	var input struct {
 		Name   string `json:"name"`
+		Type   string `json:"type"`
 		URL    string `json:"url"`
 		Secret string `json:"secret"`
 	}
@@ -1346,7 +1578,7 @@ func (s *Server) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	item, err := controls.CreateWebhook(r.Context(), input.Name, input.URL, input.Secret)
+	item, err := controls.CreateAlertDestination(r.Context(), input.Name, input.Type, input.URL, input.Secret)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "webhook_create_failed", err.Error())
 		return
@@ -1359,12 +1591,16 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := s.store.ListAudit(r.Context(), limit)
+	controls, ok := s.controls(w)
+	if !ok {
+		return
+	}
+	events, more, err := controls.ListAuditPage(r.Context(), adminCursor(r), limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	writeJSON(w, http.StatusOK, pageResponse("events", events, more))
 }
 
 func (s *Server) authenticate(next http.Handler) http.Handler {
@@ -1460,7 +1696,7 @@ func publicRoute(r *http.Request) bool {
 		r.URL.Path == "/app.js" || r.URL.Path == "/styles.css" ||
 		r.URL.Path == "/favicon.ico" ||
 		strings.HasPrefix(r.URL.Path, "/.well-known/") ||
-		r.URL.Path == "/oauth/token" || r.URL.Path == "/oauth/register" {
+		r.URL.Path == "/oauth/token" || r.URL.Path == "/oauth/register" || r.URL.Path == "/oauth/revoke" {
 		return true
 	}
 	return false

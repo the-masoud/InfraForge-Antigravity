@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -263,28 +264,9 @@ func (s *Service) AuthorizeOAuth(
 	actor domain.Actor,
 	clientID, redirectURI, challenge, challengeMethod, scope string,
 ) (string, error) {
-	if actor.Type != "user" || !actor.MFAVerified {
-		return "", ErrMFARequired
-	}
-	if challengeMethod != "S256" || len(challenge) < 43 || len(challenge) > 128 {
-		return "", errors.New("PKCE S256 code challenge is required")
-	}
-	allowed, err := s.store.OAuthClientAllowsRedirect(ctx, clientID, redirectURI)
-	if err != nil || !allowed {
-		return "", errors.New("invalid OAuth client or redirect URI")
-	}
-	requested := strings.Fields(scope)
-	if len(requested) == 0 {
-		for permission, permitted := range actor.Permissions {
-			if permitted && permission != "*" {
-				requested = append(requested, permission)
-			}
-		}
-	}
-	for _, permission := range requested {
-		if !actor.Can(permission) {
-			return "", errors.New("requested OAuth scope is not permitted")
-		}
+	requested, err := s.ValidateOAuthAuthorization(ctx, actor, clientID, redirectURI, challenge, challengeMethod, scope)
+	if err != nil {
+		return "", err
 	}
 	code, err := randomToken(32)
 	if err != nil {
@@ -295,6 +277,36 @@ func (s *Service) AuthorizeOAuth(
 		return "", err
 	}
 	return code, nil
+}
+
+// ValidateOAuthAuthorization validates an interactive authorization request
+// before InfraForge displays consent or redirects to the registered client.
+func (s *Service) ValidateOAuthAuthorization(ctx context.Context, actor domain.Actor, clientID, redirectURI, challenge, challengeMethod, scope string) ([]string, error) {
+	if actor.Type != "user" || !actor.MFAVerified {
+		return nil, ErrMFARequired
+	}
+	if challengeMethod != "S256" || len(challenge) < 43 || len(challenge) > 128 {
+		return nil, errors.New("PKCE S256 code challenge is required")
+	}
+	allowed, err := s.store.OAuthClientAllowsRedirect(ctx, clientID, redirectURI)
+	if err != nil || !allowed {
+		return nil, errors.New("invalid OAuth client or redirect URI")
+	}
+	requested := strings.Fields(scope)
+	if len(requested) == 0 {
+		for permission, permitted := range actor.Permissions {
+			if permitted && permission != "*" {
+				requested = append(requested, permission)
+			}
+		}
+		sort.Strings(requested)
+	}
+	for _, permission := range requested {
+		if !actor.Can(permission) {
+			return nil, errors.New("requested OAuth scope is not permitted")
+		}
+	}
+	return requested, nil
 }
 
 type OAuthTokenResult struct {
@@ -334,6 +346,58 @@ func (s *Service) ExchangeOAuthCode(
 		AccessToken: access, RefreshToken: refresh,
 		ExpiresIn: int(time.Until(accessExpiry).Seconds()), Scope: record.Scope,
 	}, nil
+}
+
+func (s *Service) RefreshOAuthToken(ctx context.Context, refreshToken, clientID string) (OAuthTokenResult, error) {
+	if !strings.HasPrefix(refreshToken, "ifr_") || strings.TrimSpace(clientID) == "" {
+		return OAuthTokenResult{}, ErrInvalidCredentials
+	}
+	access, err := randomToken(32)
+	if err != nil {
+		return OAuthTokenResult{}, err
+	}
+	refresh, err := randomToken(40)
+	if err != nil {
+		return OAuthTokenResult{}, err
+	}
+	access, refresh = "ifo_"+access, "ifr_"+refresh
+	accessExpiry, refreshExpiry := time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(30*24*time.Hour)
+	record, err := s.store.RotateOAuthRefreshToken(ctx, refreshToken, clientID, access, refresh, accessExpiry, refreshExpiry)
+	if err != nil {
+		return OAuthTokenResult{}, ErrInvalidCredentials
+	}
+	return OAuthTokenResult{AccessToken: access, RefreshToken: refresh, ExpiresIn: int(time.Until(accessExpiry).Seconds()), Scope: record.Scope}, nil
+}
+
+func (s *Service) RevokeOAuthToken(ctx context.Context, raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	err := s.store.RevokeOAuthToken(ctx, raw)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (s *Service) SaveOAuthConsent(ctx context.Context, actor domain.Actor, clientID, scope string) error {
+	if actor.Type != "user" || actor.ID < 1 {
+		return ErrInvalidCredentials
+	}
+	requested := strings.Fields(scope)
+	for _, permission := range requested {
+		if !actor.Can(permission) {
+			return errors.New("requested OAuth scope is not permitted")
+		}
+	}
+	return s.store.SaveOAuthConsent(ctx, actor.ID, clientID, strings.Join(requested, " "))
+}
+
+func (s *Service) OAuthConsentAllows(ctx context.Context, actor domain.Actor, clientID, scope string) (bool, error) {
+	if actor.Type != "user" || actor.ID < 1 {
+		return false, nil
+	}
+	return s.store.OAuthConsentAllows(ctx, actor.ID, clientID, strings.Fields(scope))
 }
 
 func (s *Service) Logout(ctx context.Context, rawToken string) error {

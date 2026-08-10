@@ -68,7 +68,7 @@ func (s *Store) SubmitJob(
 		return domain.Job{}, domain.JobRun{}, err
 	}
 	jobID, _ := jobResult.LastInsertId()
-	if _, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO job_versions(
 			job_id, version, executable, arguments_json, working_directory,
 			timeout_seconds, max_retries, risk, target_cidrs, payload_digest, approval_id,
@@ -76,7 +76,8 @@ func (s *Store) SubmitJob(
 		) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		jobID, spec.Executable, string(arguments), spec.WorkingDirectory, spec.TimeoutSeconds,
 		spec.MaxRetries, spec.Risk, spec.TargetCIDRs, hex.EncodeToString(digest[:]),
-		nullableActorID(spec.ApprovalID), createdBy, now); err != nil {
+		nullableActorID(spec.ApprovalID), createdBy, now)
+	if err != nil {
 		return domain.Job{}, domain.JobRun{}, err
 	}
 	runResult, err := tx.ExecContext(ctx, `
@@ -187,14 +188,14 @@ func (s *Store) EnqueueDueJob(ctx context.Context, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	var id, serverID int64
+	var id, targetID int64
 	var version int
-	var kind, value, timezone, due string
+	var targetType, kind, value, timezone, due string
 	err = tx.QueryRowContext(ctx, `
-		SELECT id, target_id, current_version, schedule_kind, schedule_value, timezone, next_run_at
+		SELECT id, target_type, target_id, current_version, schedule_kind, schedule_value, timezone, next_run_at
 		FROM jobs WHERE enabled=1 AND schedule_kind<>'manual' AND next_run_at<=?
 		ORDER BY next_run_at, id LIMIT 1`, formatTime(now)).
-		Scan(&id, &serverID, &version, &kind, &value, &timezone, &due)
+		Scan(&id, &targetType, &targetID, &version, &kind, &value, &timezone, &due)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -215,21 +216,80 @@ func (s *Store) EnqueueDueJob(ctx context.Context, now time.Time) error {
 		return ErrConflict
 	}
 	var risk string
+	var approvalID sql.NullInt64
+	var approvedUntil sql.NullString
+	var approvalDigest string
+	var approvedMaxRuns, approvedRuns int
 	if err := tx.QueryRowContext(ctx, `
-		SELECT risk FROM job_versions WHERE job_id=? AND version=?`, id, version).Scan(&risk); err != nil {
+		SELECT risk,approval_id,approved_until,approval_digest,approved_max_runs,approved_runs FROM job_versions WHERE job_id=? AND version=?`, id, version).Scan(&risk, &approvalID, &approvedUntil, &approvalDigest, &approvedMaxRuns, &approvedRuns); err != nil {
 		return err
 	}
 	if risk != "read" {
-		return errors.New("automatic schedules are limited to read-only jobs")
+		if targetType != "server" || !approvalID.Valid || approvalDigest == "" || !approvedUntil.Valid || !parseTime(approvedUntil.String).After(now) || approvedRuns >= approvedMaxRuns {
+			return errors.New("scheduled mutation approval is expired or consumed")
+		}
+		var approvalStatus, approvalExpires, storedDigest, serverScope string
+		var approvalMax, approvalUsed int
+		if err := tx.QueryRowContext(ctx, `SELECT status,expires_at,payload_digest,server_scope,max_runs,used_runs FROM approval_requests WHERE id=?`, approvalID.Int64).Scan(&approvalStatus, &approvalExpires, &storedDigest, &serverScope, &approvalMax, &approvalUsed); err != nil || approvalStatus != "approved" || storedDigest != approvalDigest || serverScope != strconv.FormatInt(targetID, 10) || !parseTime(approvalExpires).After(now) || approvalUsed >= approvalMax {
+			return errors.New("scheduled mutation approval is invalid, expired, consumed, or bound to another payload")
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE job_versions SET approved_runs=approved_runs+1 WHERE job_id=? AND version=? AND approved_runs=?`, id, version, approvedRuns)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected != 1 {
+			return ErrConflict
+		}
+		result, err = tx.ExecContext(ctx, `UPDATE approval_requests SET used_runs=used_runs+1,status=CASE WHEN used_runs+1>=max_runs THEN 'consumed' ELSE status END,updated_at=? WHERE id=? AND status='approved' AND payload_digest=? AND used_runs=?`, formatTime(now), approvalID.Int64, approvalDigest, approvalUsed)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected != 1 {
+			return ErrConflict
+		}
 	}
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO job_runs(
-			job_id, job_version, server_id, trigger_type, status, requested_by_type,
-			queued_at, retain_until
-		) VALUES (?, ?, ?, 'schedule', 'queued', 'system', ?, ?)`,
-		id, version, serverID, formatTime(now), formatTime(now.Add(30*24*time.Hour)))
-	if err != nil {
-		return err
+	var targets []struct {
+		serverID       int64
+		ordinal, batch int
+	}
+	if targetType == "server" {
+		targets = append(targets, struct {
+			serverID       int64
+			ordinal, batch int
+		}{targetID, 0, 0})
+	} else {
+		rows, err := tx.QueryContext(ctx, `SELECT server_id,ordinal,batch_number FROM job_version_targets WHERE job_id=? AND job_version=? ORDER BY ordinal`, id, version)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var target struct {
+				serverID       int64
+				ordinal, batch int
+			}
+			if err := rows.Scan(&target.serverID, &target.ordinal, &target.batch); err != nil {
+				return err
+			}
+			targets = append(targets, target)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if len(targets) == 0 {
+		return errors.New("scheduled job has no immutable targets")
+	}
+	executionKey := fmt.Sprintf("job:%d:v%d:%d", id, version, now.UnixNano())
+	for _, target := range targets {
+		runResult, err := tx.ExecContext(ctx, `INSERT INTO job_runs(job_id,job_version,server_id,trigger_type,status,requested_by_type,queued_at,retain_until,execution_key) VALUES(?,?,?,'schedule','queued','system',?,?,?)`, id, version, target.serverID, formatTime(now), formatTime(now.Add(30*24*time.Hour)), executionKey)
+		if err != nil {
+			return err
+		}
+		runID, _ := runResult.LastInsertId()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO job_run_targets(run_id,server_id,ordinal,batch_number) VALUES(?,?,?,?)`, runID, target.serverID, target.ordinal, target.batch); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -248,11 +308,45 @@ func (s *Store) ClaimJobRun(ctx context.Context, owner string, lease time.Durati
 		return ClaimedRun{}, err
 	}
 	defer tx.Rollback()
+	// Stop-on-failure batches are cancelled before claim. This prevents later
+	// targets from running after a failed canary while preserving completed runs.
+	stoppedResult, err := tx.ExecContext(ctx, `
+		UPDATE job_runs SET status='cancelled', error_code='batch_stopped',
+			error_summary='an earlier batch failed', finished_at=?
+		WHERE status='queued' AND id IN (
+			SELECT later.id FROM job_runs later
+			JOIN job_run_targets lt ON lt.run_id=later.id
+			JOIN job_versions v ON v.job_id=later.job_id AND v.version=later.job_version
+			WHERE v.stop_on_failure=1 AND EXISTS(
+				SELECT 1 FROM job_runs earlier JOIN job_run_targets et ON et.run_id=earlier.id
+				WHERE earlier.execution_key=later.execution_key AND et.batch_number<lt.batch_number
+				AND earlier.status IN ('failed','cancelled','outcome_unknown')
+			)
+		)`, formatTime(time.Now().UTC()))
+	if err != nil {
+		return ClaimedRun{}, err
+	}
 	var id int64
 	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM job_runs WHERE status='queued' AND cancel_requested=0
-		ORDER BY id LIMIT 1`).Scan(&id)
+		SELECT r.id FROM job_runs r
+		LEFT JOIN job_run_targets current_target ON current_target.run_id=r.id
+		LEFT JOIN job_versions version ON version.job_id=r.job_id AND version.version=r.job_version
+		WHERE r.status='queued' AND r.cancel_requested=0 AND (
+			current_target.run_id IS NULL OR NOT EXISTS(
+				SELECT 1 FROM job_runs previous
+				JOIN job_run_targets previous_target ON previous_target.run_id=previous.id
+				WHERE previous.execution_key=r.execution_key
+				AND previous_target.batch_number<current_target.batch_number
+				AND ((version.stop_on_failure=1 AND previous.status<>'succeeded') OR
+					(version.stop_on_failure=0 AND previous.status NOT IN ('succeeded','failed','cancelled','outcome_unknown')))
+			)
+		) ORDER BY r.id LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
+		if stopped, _ := stoppedResult.RowsAffected(); stopped > 0 {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return ClaimedRun{}, commitErr
+			}
+		}
 		return ClaimedRun{}, ErrNotFound
 	}
 	if err != nil {

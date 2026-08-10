@@ -48,7 +48,43 @@ func (s *Store) CreateAlertRule(ctx context.Context, item AlertRule) (AlertRule,
 	return item, nil
 }
 
+func (s *Store) UpdateAlertRule(ctx context.Context, id int64, item AlertRule) (AlertRule, error) {
+	if id < 1 || strings.TrimSpace(item.Name) == "" || strings.TrimSpace(item.Kind) == "" || item.FailureCount < 1 {
+		return AlertRule{}, errors.New("valid alert rule fields are required")
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE alert_rules SET name=?,monitor_id=?,kind=?,threshold=?,failure_count=?,enabled=?,updated_at=? WHERE id=?`, strings.TrimSpace(item.Name), nullableActorID(item.MonitorID), item.Kind, item.Threshold, item.FailureCount, item.Enabled, formatTime(time.Now().UTC()), id)
+	if err != nil {
+		return AlertRule{}, err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return AlertRule{}, ErrNotFound
+	}
+	item.ID = id
+	return item, nil
+}
+
+func (s *Store) DeleteAlertRule(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM alert_rules WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) CreateWebhook(ctx context.Context, name, endpoint, secret string) (domain.Webhook, error) {
+	return s.CreateAlertDestination(ctx, name, "generic", endpoint, secret)
+}
+
+func (s *Store) CreateAlertDestination(ctx context.Context, name, destinationType, endpoint, secret string) (domain.Webhook, error) {
+	if destinationType == "" {
+		destinationType = "generic"
+	}
+	if destinationType != "generic" && destinationType != "slack" {
+		return domain.Webhook{}, errors.New("destination type must be generic or slack")
+	}
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Host == "" ||
 		(parsed.Scheme != "https" && !(parsed.Scheme == "http" && webhookLoopback(parsed.Hostname()))) {
@@ -63,13 +99,155 @@ func (s *Store) CreateWebhook(ctx context.Context, name, endpoint, secret string
 	}
 	now := formatTime(time.Now().UTC())
 	result, err := s.db.ExecContext(ctx, `
-		INSERT INTO webhook_endpoints(name, url, secret_ciphertext, enabled, created_at, updated_at)
-		VALUES (?, ?, ?, 1, ?, ?)`, name, endpoint, ciphertext, now, now)
+		INSERT INTO webhook_endpoints(name, url, secret_ciphertext, enabled, created_at, updated_at, destination_type)
+		VALUES (?, ?, ?, 1, ?, ?, ?)`, name, endpoint, ciphertext, now, now, destinationType)
 	if err != nil {
 		return domain.Webhook{}, err
 	}
 	id, _ := result.LastInsertId()
-	return domain.Webhook{ID: id, Name: name, URL: endpoint, Enabled: true, CreatedAt: parseTime(now)}, nil
+	return domain.Webhook{ID: id, Name: name, Type: destinationType, URL: endpoint, Enabled: true, CreatedAt: parseTime(now), Revision: 1}, nil
+}
+
+func (s *Store) ListWebhooks(ctx context.Context, limit int) ([]domain.Webhook, error) {
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,destination_type,url,enabled,created_at,revision FROM webhook_endpoints ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []domain.Webhook
+	for rows.Next() {
+		var item domain.Webhook
+		var created string
+		if err := rows.Scan(&item.ID, &item.Name, &item.Type, &item.URL, &item.Enabled, &created, &item.Revision); err != nil {
+			return nil, err
+		}
+		item.CreatedAt = parseTime(created)
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) ListWebhooksPage(ctx context.Context, cursor int64, limit int) ([]domain.Webhook, bool, error) {
+	ids, more, err := descendingPageIDs(ctx, s.db, "webhook_endpoints", "1=1", nil, cursor, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	items := make([]domain.Webhook, 0, len(ids))
+	for _, id := range ids {
+		var item domain.Webhook
+		var created string
+		if err := s.db.QueryRowContext(ctx, `SELECT id,name,destination_type,url,enabled,created_at,revision FROM webhook_endpoints WHERE id=?`, id).Scan(&item.ID, &item.Name, &item.Type, &item.URL, &item.Enabled, &created, &item.Revision); err != nil {
+			return nil, false, err
+		}
+		item.CreatedAt = parseTime(created)
+		items = append(items, item)
+	}
+	return items, more, nil
+}
+
+func (s *Store) UpdateAlertDestination(ctx context.Context, id, revision int64, name, destinationType, endpoint, secret string, enabled bool) (domain.Webhook, error) {
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && !(parsed.Scheme == "http" && webhookLoopback(parsed.Hostname()))) {
+		return domain.Webhook{}, errors.New("webhook URL requires HTTPS except for loopback testing")
+	}
+	if destinationType != "generic" && destinationType != "slack" {
+		return domain.Webhook{}, errors.New("destination type must be generic or slack")
+	}
+	var cipher string
+	if secret == "" {
+		if err := s.db.QueryRowContext(ctx, `SELECT secret_ciphertext FROM webhook_endpoints WHERE id=?`, id).Scan(&cipher); err != nil {
+			return domain.Webhook{}, err
+		}
+	} else {
+		if len(secret) < 32 {
+			return domain.Webhook{}, errors.New("webhook signing secret must contain at least 32 characters")
+		}
+		cipher, err = s.vault.Encrypt(secret)
+		if err != nil {
+			return domain.Webhook{}, err
+		}
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE webhook_endpoints SET name=?,destination_type=?,url=?,secret_ciphertext=?,enabled=?,updated_at=?,revision=revision+1 WHERE id=? AND revision=?`, strings.TrimSpace(name), destinationType, endpoint, cipher, enabled, formatTime(time.Now().UTC()), id, revision)
+	if err != nil {
+		return domain.Webhook{}, err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return domain.Webhook{}, ErrConflict
+	}
+	items, _, err := s.ListWebhooksPage(ctx, id+1, 1)
+	if err != nil || len(items) != 1 || items[0].ID != id {
+		// Cursor helpers are descending and unsuitable for exact reload.
+		var item domain.Webhook
+		var created string
+		err = s.db.QueryRowContext(ctx, `SELECT id,name,destination_type,url,enabled,created_at,revision FROM webhook_endpoints WHERE id=?`, id).Scan(&item.ID, &item.Name, &item.Type, &item.URL, &item.Enabled, &created, &item.Revision)
+		item.CreatedAt = parseTime(created)
+		return item, err
+	}
+	return items[0], nil
+}
+
+func (s *Store) DeleteWebhook(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM webhook_endpoints WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListAlertRules(ctx context.Context, limit int) ([]AlertRule, error) {
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,COALESCE(monitor_id,0),kind,COALESCE(threshold,0),failure_count,enabled FROM alert_rules ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AlertRule
+	for rows.Next() {
+		var item AlertRule
+		if err := rows.Scan(&item.ID, &item.Name, &item.MonitorID, &item.Kind, &item.Threshold, &item.FailureCount, &item.Enabled); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) ListAlertRulesPage(ctx context.Context, cursor int64, limit int) ([]AlertRule, bool, error) {
+	limit = boundedPageLimit(limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id,name,COALESCE(monitor_id,0),kind,COALESCE(threshold,0),failure_count,enabled
+		FROM alert_rules
+		WHERE (?=0 OR id<?)
+		ORDER BY id DESC
+		LIMIT ?`, cursor, cursor, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]AlertRule, 0, limit+1)
+	for rows.Next() {
+		var item AlertRule
+		if err := rows.Scan(&item.ID, &item.Name, &item.MonitorID, &item.Kind, &item.Threshold, &item.FailureCount, &item.Enabled); err != nil {
+			return nil, false, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	more := len(items) > limit
+	if more {
+		items = items[:limit]
+	}
+	return items, more, nil
 }
 
 func (s *Store) ListAlerts(ctx context.Context, limit int) ([]domain.Alert, error) {
@@ -113,6 +291,39 @@ func (s *Store) ListAlerts(ctx context.Context, limit int) ([]domain.Alert, erro
 	return result, rows.Err()
 }
 
+func (s *Store) ListAlertsPage(ctx context.Context, cursor int64, limit int) ([]domain.Alert, bool, error) {
+	ids, more, err := descendingPageIDs(ctx, s.db, "alert_events", "1=1", nil, cursor, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	items := make([]domain.Alert, 0, len(ids))
+	for _, id := range ids {
+		var item domain.Alert
+		var ruleID, monitorID, serverID sql.NullInt64
+		var created string
+		var resolved sql.NullString
+		err := s.db.QueryRowContext(ctx, `SELECT id,rule_id,monitor_id,server_id,dedupe_key,state,summary,status,delivery_attempts,created_at,resolved_at FROM alert_events WHERE id=?`, id).Scan(&item.ID, &ruleID, &monitorID, &serverID, &item.DedupeKey, &item.State, &item.Summary, &item.Status, &item.DeliveryAttempts, &created, &resolved)
+		if err != nil {
+			return nil, false, err
+		}
+		if ruleID.Valid {
+			item.RuleID = ruleID.Int64
+		}
+		if monitorID.Valid {
+			item.MonitorID = monitorID.Int64
+		}
+		if serverID.Valid {
+			item.ServerID = serverID.Int64
+		}
+		item.CreatedAt = parseTime(created)
+		if resolved.Valid {
+			item.ResolvedAt = parseTime(resolved.String)
+		}
+		items = append(items, item)
+	}
+	return items, more, nil
+}
+
 func (s *Store) PendingAlert(ctx context.Context) (domain.Alert, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `
@@ -139,7 +350,7 @@ func (s *Store) PendingAlert(ctx context.Context) (domain.Alert, error) {
 
 func (s *Store) AlertWebhooks(ctx context.Context) ([]WebhookDelivery, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, url, secret_ciphertext, enabled, created_at
+		SELECT id, name, destination_type, url, secret_ciphertext, enabled, created_at
 		FROM webhook_endpoints WHERE enabled=1 ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -149,7 +360,7 @@ func (s *Store) AlertWebhooks(ctx context.Context) ([]WebhookDelivery, error) {
 	for rows.Next() {
 		var item WebhookDelivery
 		var ciphertext, created string
-		if err := rows.Scan(&item.Webhook.ID, &item.Webhook.Name, &item.Webhook.URL,
+		if err := rows.Scan(&item.Webhook.ID, &item.Webhook.Name, &item.Webhook.Type, &item.Webhook.URL,
 			&ciphertext, &item.Webhook.Enabled, &created); err != nil {
 			return nil, err
 		}

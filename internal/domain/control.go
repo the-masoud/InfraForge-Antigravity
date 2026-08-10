@@ -184,7 +184,72 @@ type Alert struct {
 type Webhook struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
+	Type      string    `json:"type"`
 	URL       string    `json:"url"`
 	Enabled   bool      `json:"enabled"`
 	CreatedAt time.Time `json:"createdAt"`
+	Revision  int64     `json:"revision"`
+}
+
+type Role struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Builtin     bool      `json:"builtin"`
+	Permissions []string  `json:"permissions"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+type ServerGroup struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	ServerIDs   []int64   `json:"serverIds"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+	Revision    int64     `json:"revision"`
+}
+
+type CredentialProfile struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	AuthType    string    `json:"authType"`
+	SourceType  string    `json:"sourceType"`
+	SourceRef   string    `json:"sourceRef,omitempty"`
+	CreatedAt   time.Time `json:"createdAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+	Revision    int64     `json:"revision"`
+}
+
+type OAuthClient struct {
+	ID           int64     `json:"id"`
+	ClientID     string    `json:"clientId"`
+	Name         string    `json:"name"`
+	RedirectURIs []string  `json:"redirectUris"`
+	CreatedAt    time.Time `json:"createdAt"`
+	RevokedAt    time.Time `json:"revokedAt,omitempty"`
+}
+
+type JobVersionControls struct {
+	ApprovedUntil   time.Time `json:"approvedUntil,omitempty"`
+	ApprovedMaxRuns int       `json:"approvedMaxRuns"`
+	ApprovedRuns    int       `json:"approvedRuns"`
+	CanaryCount     int       `json:"canaryCount"`
+	BatchSize       int       `json:"batchSize"`
+	StopOnFailure   bool      `json:"stopOnFailure"`
+}
+
+type JobPlan struct {
+	Name           string             `json:"name"`
+	JobType        string             `json:"jobType"`
+	TargetType     string             `json:"targetType"`
+	TargetID       int64              `json:"targetId"`
+	Spec           JobSpec            `json:"spec"`
+	ScheduleKind   string             `json:"scheduleKind"`
+	ScheduleValue  string             `json:"scheduleValue"`
+	Timezone       string             `json:"timezone"`
+	Controls       JobVersionControls `json:"controls"`
+	ApprovalID     int64              `json:"approvalId,omitempty"`
+	ApprovalDigest string             `json:"-"`
 }

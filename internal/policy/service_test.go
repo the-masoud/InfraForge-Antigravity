@@ -99,6 +99,40 @@ func TestApprovalSeparationOfDuty(t *testing.T) {
 	}
 }
 
+func TestScheduledAuthorizationBindsWithoutConsumingRun(t *testing.T) {
+	ctx := context.Background()
+	repository := policyTestStore(t)
+	service := New(repository)
+	requesterUser, _ := repository.CreateUser(ctx, "schedule-requester", "", "hash", "operator", true)
+	approverUser, _ := repository.CreateUser(ctx, "schedule-approver", "", "hash", "administrator", true)
+	actor := domain.Actor{Type: "user", ID: requesterUser.ID, MFAVerified: true, Permissions: map[string]bool{"operations.write": true}}
+	operation := Operation{Name: "server_run", ServerID: 7, ServerName: "server", Host: "10.20.0.7", Executable: "/usr/bin/systemctl", Arguments: []string{"restart", "api"}, Risk: "change"}
+	if _, err := repository.CreatePolicy(ctx, domain.Policy{Name: "scheduled", Effect: "allow", ActorScope: "*", ServerScope: "7", Operation: "server_run", Executable: "/usr/bin/systemctl", TargetCIDRs: "10.20.0.0/24", Risk: "change", ApprovalRequired: true, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	approval, err := service.RequestApproval(ctx, actor, operation, "scheduled", 2, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	approver := domain.Actor{Type: "user", ID: approverUser.ID, MFAVerified: true, Permissions: map[string]bool{"operations.approve": true}}
+	if _, err := repository.DecideApproval(ctx, approval.ID, approver, "approve", "reviewed"); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := service.AuthorizeScheduled(ctx, actor, operation, approval.ID)
+	if err != nil || decision.Digest == "" {
+		t.Fatalf("decision=%+v err=%v", decision, err)
+	}
+	persisted, _ := repository.GetApproval(ctx, approval.ID)
+	if persisted.UsedRuns != 0 || persisted.Status != "approved" {
+		t.Fatalf("scheduled binding consumed approval: %+v", persisted)
+	}
+	mutated := operation
+	mutated.Arguments = []string{"restart", "database"}
+	if _, err := service.AuthorizeScheduled(ctx, actor, mutated, approval.ID); err == nil {
+		t.Fatal("scheduled approval accepted mutated payload")
+	}
+}
+
 func TestPathBoundary(t *testing.T) {
 	if !pathWithin("/etc/infraforge/config.toml", "/etc/infraforge") {
 		t.Fatal("valid child path was denied")

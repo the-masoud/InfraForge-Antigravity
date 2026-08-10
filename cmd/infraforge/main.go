@@ -84,6 +84,8 @@ func run(args []string) error {
 		return runAdminCommand(args)
 	case "backup":
 		return runBackupCommand(args)
+	case "key":
+		return runKeyCommand(args)
 	case "discovery":
 		return runDiscoveryCommand(args)
 	case "version":
@@ -777,6 +779,99 @@ func runBackupCommand(args []string) error {
 	}
 }
 
+func runKeyCommand(args []string) error {
+	if len(args) == 0 || args[0] != "rotate" {
+		return errors.New(`key requires "rotate --new-key-file <protected-file>"`)
+	}
+	var keyFile string
+	configArgs := make([]string, 0, len(args))
+	for index := 1; index < len(args); index++ {
+		if args[index] == "--new-key-file" {
+			if index+1 >= len(args) {
+				return errors.New("--new-key-file requires a value")
+			}
+			keyFile = args[index+1]
+			index++
+		} else {
+			configArgs = append(configArgs, args[index])
+		}
+	}
+	if keyFile == "" {
+		return errors.New("key rotate requires --new-key-file")
+	}
+	keyBytes, err := readProtectedFile(keyFile, "new-key-file")
+	if err != nil {
+		return err
+	}
+	defer clearBytes(keyBytes)
+	replacement, err := vault.OpenKeyMaterial(strings.TrimSpace(string(keyBytes)))
+	if err != nil {
+		return fmt.Errorf("new-key-file is invalid: %w", err)
+	}
+	cfg, err := config.Load(configArgs)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	databasePath, err := store.DatabasePath(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	status, err := store.InspectMigrations(ctx, databasePath, cfg.DatabaseBusyTimeout)
+	if err != nil {
+		return err
+	}
+	if status.CurrentVersion != status.LatestVersion {
+		return errors.New("key rotation requires a fully migrated database")
+	}
+	manifest, backupPath, err := store.CreateBackup(ctx, cfg.DataDir, cfg.DatabaseBusyTimeout, version)
+	if err != nil {
+		return fmt.Errorf("mandatory pre-rotation backup failed: %w", err)
+	}
+	if manifest.IntegrityResult != "ok" {
+		return errors.New("mandatory pre-rotation backup did not pass integrity verification")
+	}
+	current, err := vault.OpenWithOptions(cfg.DataDir, false)
+	if err != nil {
+		return err
+	}
+	options := storeOptions(cfg)
+	options.MigrationMode = store.MigrationModeManual
+	repository, err := store.OpenWithOptions(ctx, cfg.DataDir, current, options)
+	if err != nil {
+		return err
+	}
+	defer repository.Close()
+	if err := repository.RotateEncryption(ctx, replacement); err != nil {
+		return fmt.Errorf("rotate encrypted data: %w", err)
+	}
+	fmt.Printf("encrypted data rotated; verified backup retained at %s\n", backupPath)
+	fmt.Println("install the protected replacement key before the next InfraForge start; retain the old key until validation completes")
+	return nil
+}
+
+func readProtectedFile(path, label string) ([]byte, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", label, err)
+	}
+	info, err := os.Stat(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file", label)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("%s must not be readable or writable by group or others", label)
+	}
+	content, err := os.ReadFile(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	return content, nil
+}
+
 func initialize(ctx context.Context, cfg config.Config) (*store.Store, *sshx.Manager, func(), error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, nil, nil, fmt.Errorf("create data directory: %w", err)
@@ -909,6 +1004,7 @@ Usage:
   infraforge backup list            List backup manifests
   infraforge backup verify --file   Verify checksum and SQLite integrity
   infraforge backup restore --file  Restore a backup while InfraForge is stopped
+	infraforge key rotate --new-key-file Rotate encrypted data offline after a verified backup
   infraforge discovery probe        Run one explicit verified read-only Linux discovery probe
   infraforge discovery validate-live Run isolated persisted validation; securely prompts for a missing password
   infraforge version                Print the version

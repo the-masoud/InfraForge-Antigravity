@@ -115,6 +115,27 @@ func TestEmbeddedUIProtectsHiddenAndSensitiveForms(t *testing.T) {
 	}
 }
 
+func TestAdministrationAssetsIncludePhase4Workflows(t *testing.T) {
+	page, err := fs.ReadFile(assets, "web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := fs.ReadFile(assets, "web/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range []string{`data-admin-tab="users"`, `data-admin-tab="oauth"`, `data-admin-tab="jobs"`} {
+		if !strings.Contains(string(page), marker) {
+			t.Fatalf("embedded administration page missing %s", marker)
+		}
+	}
+	for _, marker := range []string{"/api/credential-profiles", "data-admin-more", "/runs?limit=100", "data-revoke-oauth"} {
+		if !strings.Contains(string(script), marker) {
+			t.Fatalf("embedded administration script missing %s", marker)
+		}
+	}
+}
+
 func TestServerDetailsLayoutKeepsTabsOutsideScrollableContent(t *testing.T) {
 	stylesheet, err := fs.ReadFile(assets, "web/styles.css")
 	if err != nil {

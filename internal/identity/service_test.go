@@ -145,6 +145,25 @@ func TestOAuthAuthorizationCodePKCE(t *testing.T) {
 		"http://127.0.0.1:9876/callback", verifier); err == nil {
 		t.Fatal("authorization code was reusable")
 	}
+	refreshed, err := service.RefreshOAuthToken(ctx, result.RefreshToken, clientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RefreshOAuthToken(ctx, result.RefreshToken, clientID); err == nil {
+		t.Fatal("rotated refresh token was reusable")
+	}
+	if _, err := service.AuthenticateOAuthToken(ctx, refreshed.AccessToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RevokeOAuthToken(ctx, refreshed.RefreshToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.AuthenticateOAuthToken(ctx, refreshed.AccessToken); err == nil {
+		t.Fatal("revocation did not invalidate the token family row")
+	}
+	if _, err := service.ValidateOAuthAuthorization(ctx, actorWithPermissions(authenticated.id, "viewer", permissions), clientID, "https://attacker.invalid/callback", challenge, "S256", "servers.read"); err == nil {
+		t.Fatal("unregistered redirect URI passed pre-consent validation")
+	}
 }
 
 func TestLoginThrottleAppliesToUnknownAccounts(t *testing.T) {

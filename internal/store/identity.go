@@ -431,6 +431,59 @@ func (s *Store) RevokeServiceToken(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *Store) RotateServiceToken(ctx context.Context, id int64, rawToken string) (domain.ServiceToken, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return domain.ServiceToken{}, errors.New("new token is required")
+	}
+	hash := sha256.Sum256([]byte(rawToken))
+	prefix := rawToken
+	if len(prefix) > 12 {
+		prefix = prefix[:12]
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ServiceToken{}, err
+	}
+	defer tx.Rollback()
+	var name, permissions, servers, cidrs string
+	var userID sql.NullInt64
+	var maxConcurrency int
+	var expires sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT name,user_id,permissions,server_scope,source_cidrs,max_concurrency,expires_at FROM service_tokens WHERE id=? AND revoked_at IS NULL`, id).Scan(&name, &userID, &permissions, &servers, &cidrs, &maxConcurrency, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.ServiceToken{}, ErrNotFound
+	}
+	if err != nil {
+		return domain.ServiceToken{}, err
+	}
+	now := formatTime(time.Now().UTC())
+	result, err := tx.ExecContext(ctx, `INSERT INTO service_tokens(name,token_prefix,token_hash,user_id,permissions,server_scope,source_cidrs,max_concurrency,expires_at,legacy,created_at) VALUES(?,?,?,?,?,?,?,?,?,0,?)`, name+" (rotated)", prefix, hex.EncodeToString(hash[:]), nullableNullInt64(userID), permissions, servers, cidrs, maxConcurrency, nullableNullString(expires), now)
+	if err != nil {
+		return domain.ServiceToken{}, err
+	}
+	newID, _ := result.LastInsertId()
+	if _, err := tx.ExecContext(ctx, `UPDATE service_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL`, now, id); err != nil {
+		return domain.ServiceToken{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.ServiceToken{}, err
+	}
+	return s.GetServiceToken(ctx, newID)
+}
+
+func nullableNullInt64(value sql.NullInt64) any {
+	if value.Valid {
+		return value.Int64
+	}
+	return nil
+}
+func nullableNullString(value sql.NullString) any {
+	if value.Valid {
+		return value.String
+	}
+	return nil
+}
+
 func (s *Store) AuthenticateServiceToken(
 	ctx context.Context,
 	rawToken, sourceIP string,

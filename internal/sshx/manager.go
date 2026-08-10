@@ -22,6 +22,7 @@ import (
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 const (
@@ -100,9 +101,12 @@ func (m *Manager) connect(ctx context.Context, server domain.ServerSecret, appro
 	if !server.Enabled {
 		return nil, "", errors.New("server is disabled")
 	}
-	auth, err := authMethod(server)
+	auth, authCloser, err := authMethod(server)
 	if err != nil {
 		return nil, "", err
+	}
+	if authCloser != nil {
+		defer authCloser.Close()
 	}
 
 	var observedFingerprint string
@@ -162,14 +166,14 @@ func (m *Manager) connect(ctx context.Context, server domain.ServerSecret, appro
 	return client, observedFingerprint, nil
 }
 
-func authMethod(server domain.ServerSecret) (ssh.AuthMethod, error) {
+func authMethod(server domain.ServerSecret) (ssh.AuthMethod, io.Closer, error) {
 	switch server.AuthType {
 	case domain.AuthPassword:
 		if server.Credential == "" {
-			return nil, errors.New("password is empty")
+			return nil, nil, errors.New("password is empty")
 		}
-		return ssh.Password(server.Credential), nil
-	case domain.AuthPrivateKey:
+		return ssh.Password(server.Credential), nil, nil
+	case domain.AuthPrivateKey, domain.AuthSSHCert:
 		var signer ssh.Signer
 		var err error
 		key := []byte(server.Credential)
@@ -179,11 +183,35 @@ func authMethod(server domain.ServerSecret) (ssh.AuthMethod, error) {
 			signer, err = ssh.ParsePrivateKey(key)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parse SSH private key: %w", err)
+			return nil, nil, fmt.Errorf("parse SSH private key: %w", err)
 		}
-		return ssh.PublicKeys(signer), nil
+		if server.AuthType == domain.AuthSSHCert {
+			publicKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(server.Certificate))
+			if err != nil {
+				return nil, nil, errors.New("parse SSH user certificate failed")
+			}
+			certificate, ok := publicKey.(*ssh.Certificate)
+			if !ok {
+				return nil, nil, errors.New("configured SSH certificate is not an OpenSSH certificate")
+			}
+			signer, err = ssh.NewCertSigner(certificate, signer)
+			if err != nil {
+				return nil, nil, errors.New("SSH certificate does not match its private key")
+			}
+		}
+		return ssh.PublicKeys(signer), nil, nil
+	case domain.AuthSSHAgent:
+		socket := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK"))
+		if socket == "" {
+			return nil, nil, errors.New("SSH agent socket is not configured")
+		}
+		connection, err := net.DialTimeout("unix", socket, defaultTimeout)
+		if err != nil {
+			return nil, nil, errors.New("connect to SSH agent failed")
+		}
+		return ssh.PublicKeysCallback(agent.NewClient(connection).Signers), connection, nil
 	default:
-		return nil, fmt.Errorf("unsupported SSH authentication type %q", server.AuthType)
+		return nil, nil, fmt.Errorf("unsupported SSH authentication type %q", server.AuthType)
 	}
 }
 

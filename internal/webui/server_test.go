@@ -222,6 +222,25 @@ func TestReadinessFailureIsPublic(t *testing.T) {
 	}
 }
 
+func TestOAuthMetadataAndUnavailableEndpointsFailSafely(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	server := webui.New(nil, nil, "test", "", logger)
+	handler := server.Handler(http.NotFoundHandler())
+	request := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "refresh_token") || !strings.Contains(response.Body.String(), "revocation_endpoint") {
+		t.Fatalf("metadata status=%d body=%s", response.Code, response.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader("grant_type=refresh_token"))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("OAuth endpoint without identity status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 func TestSeparateAdminMCPAuthenticationAndNetworkAllowlist(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	server := webui.NewSecure(nil, nil, "test", webui.SecurityOptions{

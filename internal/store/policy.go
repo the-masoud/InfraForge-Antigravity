@@ -82,6 +82,36 @@ func (s *Store) GetPolicy(ctx context.Context, id int64) (domain.Policy, error) 
 	return item, err
 }
 
+func (s *Store) UpdatePolicy(ctx context.Context, id, revision int64, input domain.Policy) (domain.Policy, error) {
+	if id < 1 || revision < 1 || strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.Operation) == "" {
+		return domain.Policy{}, errors.New("policy ID, revision, name, and operation are required")
+	}
+	if input.Effect != "allow" && input.Effect != "deny" {
+		return domain.Policy{}, errors.New("policy effect must be allow or deny")
+	}
+	if input.Priority == 0 {
+		input.Priority = 100
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE policies SET name=?,description=?,effect=?,actor_scope=?,server_scope=?,operation=?,executable=?,argument_pattern=?,path_prefix=?,target_cidrs=?,risk=?,approval_required=?,enabled=?,priority=?,updated_at=?,revision=revision+1 WHERE id=? AND revision=?`, strings.TrimSpace(input.Name), strings.TrimSpace(input.Description), input.Effect, input.ActorScope, input.ServerScope, input.Operation, input.Executable, input.ArgumentPattern, input.PathPrefix, input.TargetCIDRs, input.Risk, input.ApprovalRequired, input.Enabled, input.Priority, formatTime(time.Now().UTC()), id, revision)
+	if err != nil {
+		return domain.Policy{}, err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return domain.Policy{}, ErrConflict
+	}
+	return s.GetPolicy(ctx, id)
+}
+func (s *Store) DeletePolicy(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM policies WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func scanPolicy(row scanner) (domain.Policy, error) {
 	var item domain.Policy
 	var created, updated string

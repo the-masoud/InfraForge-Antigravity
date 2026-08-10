@@ -45,6 +45,7 @@ type Target struct {
 type Credential struct {
 	Secret        string
 	KeyPassphrase string
+	Certificate   string
 }
 
 type CredentialProvider interface {
@@ -78,7 +79,7 @@ func (connector *Connector) Connect(ctx context.Context, target Target) (*Execut
 	if err != nil {
 		return nil, errors.New("resolve SSH credential failed")
 	}
-	if credential.Secret == "" {
+	if credential.Secret == "" && target.AuthType != domain.AuthSSHAgent {
 		return nil, errors.New("SSH credential is empty")
 	}
 	resolved, err := controlpolicy.ResolveAllowedTarget(ctx, target.Address, target.AllowedNetworks)
@@ -88,7 +89,7 @@ func (connector *Connector) Connect(ctx context.Context, target Target) (*Execut
 	server := domain.ServerSecret{Server: domain.Server{
 		ID: target.ServerID, Host: resolved.String(), Port: target.Port, Username: target.Username,
 		AuthType: target.AuthType, Enabled: true, HostFingerprint: target.HostFingerprint,
-	}, Credential: credential.Secret, KeyPassphrase: credential.KeyPassphrase}
+	}, Credential: credential.Secret, KeyPassphrase: credential.KeyPassphrase, Certificate: credential.Certificate}
 	client, _, err := connector.manager.Connect(ctx, server)
 	if err != nil {
 		var mismatch *sshx.HostKeyMismatchError
@@ -122,7 +123,7 @@ func validateTarget(target Target) error {
 	if target.HostFingerprint == "" {
 		return errors.New("pinned SSH host fingerprint is required")
 	}
-	if target.AuthType != domain.AuthPassword && target.AuthType != domain.AuthPrivateKey {
+	if target.AuthType != domain.AuthPassword && target.AuthType != domain.AuthPrivateKey && target.AuthType != domain.AuthSSHAgent && target.AuthType != domain.AuthSSHCert {
 		return errors.New("unsupported SSH authentication type")
 	}
 	return nil
