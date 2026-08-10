@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-This document provides the authoritative design and implementation specification for **Phase 7: Controlled Action Authorization and Runtime Execution** in InfraForge. It defines the architecture, state machine, safety boundaries, threat model, persistence requirements, API contracts, test matrix, acceptance criteria, and phased implementation roadmap required to activate policy-controlled infrastructure remediation safely without compromising security.
+This document provides the authoritative implementation contract and design specification for **Phase 7: Controlled Action Authorization and Runtime Execution** in InfraForge. It defines the architecture, state machine, safety boundaries, threat model, persistence requirements, API contracts, test matrix, acceptance criteria, definition of done, and phased implementation roadmap required to activate policy-controlled infrastructure remediation safely without compromising security.
 
 ---
 
@@ -11,11 +11,11 @@ This document provides the authoritative design and implementation specification
 Repository documentation explicitly defines Phase 7 scope across multiple core architectural files:
 
 - **Controlled Action Execution**: Wiring the abstract `internal/actions` contracts (`PolicyValidator`, `Authorizer`, `PreconditionChecker`, `Executor`, `Verifier`, `AuditRecorder`) into the application runtime.
-- **Controlled Remediation**: Executing explicit, typed remediation operations (e.g., `restart_service`, `reload_service`, `rotate_logs`, `truncate_temp_files`, `collect_diagnostics`) against target Linux servers over SSH.
+- **Controlled Remediation**: Executing explicit, typed remediation operations (starting with `restart_service`) against target Linux servers over SSH.
 - **Automatic Action Trigger Evaluation**: Evaluating authoritative monitoring alerts, health checks, and log intelligence evidence against user-defined, fail-closed policy rules to generate `ActionRequest` proposals.
 - **Independent Post-Execution Verification**: Recollecting authoritative server state immediately after execution to verify whether the underlying operational problem was resolved, improved, unchanged, or degraded.
 - **Bounded Rollback Operations**: Executing pre-registered, policy-approved rollback procedures when post-action verification fails or execution produces an unrecoverable failure state.
-- **Controlled Autonomous Mutation**: Enabling policy-restricted autonomous remediation for approved, low-risk, single-target operations under strict blast-radius, rate-limit, and emergency lock constraints.
+- **Controlled Autonomous Mutation**: Enabling policy-restricted autonomous remediation for approved, low-risk, single-target operations under strict blast-radius, rate-limit, and opt-in constraints.
 
 ---
 
@@ -34,19 +34,52 @@ The Phase 7 scope is established by evidence found in the following repository d
 
 ---
 
-## 4. Explicit Non-Goals
+## 4. Approved Design Decisions
+
+The following architectural and policy decisions are **APPROVED DESIGN DECISIONS** for Phase 7 implementation:
+
+1. **Autonomous Remediation Controls**:
+   - **DISABLED BY DEFAULT**. Absence of explicit opt-in means DENY.
+   - Future autonomous execution may occur ONLY when ALL applicable controls pass:
+     - Target server explicitly opted in (`autonomous_remediation_enabled = 1` in `servers` table).
+     - Policy explicitly permits `policy_autonomous` mode for the target environment and action risk.
+     - Action type explicitly eligible for autonomy.
+     - Authentication, authorization, server scope, CIDR safety, SSH host-key verification, preconditions, pre-execution audit logging, bounded execution, post-execution verification, and final durable audit all pass cleanly.
+   - **AI/Reasoning Prohibition**: AI models and reasoning prompts MUST NOT be able to enable autonomous mode, modify server opt-in toggles, modify policy eligibility, approve their own execution, bypass approval/policy/audit boundaries, or invoke the executor directly.
+
+2. **Rollback Specification & Trust Boundary**:
+   - Rollback definitions MUST be trusted, typed, predefined, server-side controlled, and associated statically with a trusted policy/action definition in the repository database.
+   - Rollback executable strings MUST NOT be dynamically supplied by `ActionRequest`, HTTP request bodies, MCP tool parameters, AI reasoning output, free-form user input, or untrusted payload data.
+   - The runtime must NEVER invent or hallucinate a rollback command.
+   - When no safe deterministic rollback procedure exists, `RollbackStatus` `rollback_not_available` is valid and mandatory.
+   - Rollback execution must pass the exact same pre-audit, CIDR, host-key, and timeout safety controls as the primary action.
+
+3. **Approved Initial Executable Mutation Surface**:
+   - The INITIAL executable mutating action type is **`restart_service` ONLY**.
+   - `rotate_logs` and `truncate_temp_files` are deferred to later sub-phases. `collect_diagnostics` is read-only and remains on diagnostic paths.
+   - `restart_service` is defined as a strictly typed action (`ActionType` = `"restart_service"`, requiring parameter `"service_name"`). It MUST NEVER become an arbitrary shell escape hatch.
+   - Initial Stage 1–4 execution MUST require explicit human approval (`human_approval` or `multi_person_approval`). Autonomous `restart_service` is disabled in Stage 1 and may only be enabled in Stage 5 after all autonomous safety controls have been tested.
+
+4. **Repository Baseline Versioning**:
+   - Repository baseline milestone: **Phase 6** (`phase-6-complete` commit `06dd507`).
+   - SQLite Schema Version: **`12`**.
+   - Binary Source Version: **`dev`** (defined as `var version = "dev"` in `cmd/infraforge/main.go`). Build pipelines may override this at compile time via `-ldflags "-X main.version=0.6.0"`.
+
+---
+
+## 5. Explicit Non-Goals
 
 The following capabilities are explicitly **out of scope** for Phase 7:
 
-- Unrestricted, free-form arbitrary shell execution by AI models or automated triggers.
-- Multi-server group mutations, broadcast playbook execution, or distributed orchestration.
+- Unrestricted, free-form arbitrary shell string execution by AI models or automated triggers.
+- Multi-server group mutations, broadcast playbook execution, or distributed multi-node orchestration.
 - Autonomous execution of high-risk or destructive infrastructure changes without human multi-person approval.
 - Bypassing pre-execution audit logging, SSH host-key verification, or destination CIDR checks.
 - Direct execution of AI model recommendations without passing through policy validation and authorization.
 
 ---
 
-## 5. Existing Phase 1–6 Foundations Reused by Phase 7
+## 6. Existing Phase 1–6 Foundations Reused by Phase 7
 
 Phase 7 builds directly upon existing, production-tested components without duplicate implementation:
 
@@ -54,13 +87,13 @@ Phase 7 builds directly upon existing, production-tested components without dupl
 - **`internal/sshx`**: Pinned SSH host-key verification, destination CIDR validation, DNS rebinding checks, and structured command execution.
 - **`internal/policy`**: Target CIDR checking, executable allowlists, approval payload digest verification, and separation of duties.
 - **`internal/jobs`**: Background scheduler leases, per-server mutation serialization locks, job execution timeouts, and cancellation.
-- **`internal/store`**: SQLite database with WAL mode, foreign key enforcement, busy timeout, and verified schema migrations.
+- **`internal/store`**: SQLite database with WAL mode, foreign key enforcement, busy timeout, and verified schema migrations (Schema 12 baseline).
 - **`internal/identity`**: RBAC permissions, Argon2id passwords, session tokens, and OAuth 2.0 PKCE authentication.
 - **`internal/logsafe`**: Structured log redaction for private keys, credentials, and sensitive tokens.
 
 ---
 
-## 6. Existing `internal/actions` Contracts
+## 7. Existing `internal/actions` Contracts
 
 The `internal/actions/contracts.go` package defines six core Go interfaces:
 
@@ -92,9 +125,9 @@ type AuditRecorder interface {
 
 ---
 
-## 7. Current Wiring Gaps
+## 8. Current Wiring Gaps
 
-While the interface definitions exist in `internal/actions/contracts.go`, the following gaps exist in current production code:
+While interface definitions exist in `internal/actions/contracts.go`, the following wiring gaps exist in current Phase 6 production code:
 
 1. **No Executor Implementation**: No Go struct implements `actions.Executor` using `sshx.Runner`.
 2. **No Precondition or Verifier Implementation**: Precondition checking and post-execution verification services do not exist.
@@ -104,7 +137,7 @@ While the interface definitions exist in `internal/actions/contracts.go`, the fo
 
 ---
 
-## 8. Security Invariants
+## 9. Security Invariants
 
 Phase 7 MUST strictly preserve all 24 security invariants:
 
@@ -116,13 +149,13 @@ Phase 7 MUST strictly preserve all 24 security invariants:
 6. **SSH Host-Key Pinning**: Host fingerprints must match the pinned fingerprint in SQLite. Unknown or changed keys abort execution.
 7. **DNS/Target Safety Controls**: Destination IP is resolved and verified against CIDR policy prior to opening TCP connections.
 8. **Payload-Bound Approvals**: Approvals are cryptographically bound to an immutable payload SHA-256 digest.
-9. **Separation of Duties**: The user proposing an action cannot approve their own action.
+9. **Separation of Duties**: The user proposing an action cannot approve their own action (`requester_principal_id != approver_principal_id`).
 10. **Pre-Execution Audit Persistence**: The start-audit record must be written synchronously to SQLite before SSH execution begins.
 11. **Fail-Closed Audit Behavior**: If pre-execution audit write fails, execution MUST abort immediately.
 12. **Credential Encryption at Rest**: Passwords and private keys remain encrypted via AES-256-GCM in SQLite.
 13. **Secret Redaction**: Structured logger redacts secrets, credentials, Bearer tokens, and key material.
 14. **Bounded Execution**: Execution stdout/stderr is capped at 64 KiB per stream and encrypted at rest.
-15. **Timeout Handling**: Every remote operation is subject to strict context deadlines (e.g., 60 seconds).
+15. **Timeout Handling**: Every remote operation is subject to strict context deadlines.
 16. **Cancellation Handling**: Execution respects context cancellation and releases locks immediately.
 17. **Per-Server Mutation Serialization**: Only one mutating operation can execute on a target server at any time.
 18. **Durable Job Behavior**: Action execution state machine survives application restarts gracefully.
@@ -135,7 +168,7 @@ Phase 7 MUST strictly preserve all 24 security invariants:
 
 ---
 
-## 9. Threat Model
+## 10. Threat Model
 
 - **Malicious AI Output**: AI model generates harmful shell commands. *Mitigation*: Actions use strictly typed parameters (`restart_service`), executable allowlists, and policy validation. Free-form commands are rejected.
 - **Replay Attacks**: Attacker attempts to re-execute a previously approved action payload. *Mitigation*: Action approvals specify `one_time` execution, bounded expiration, and unique execution nonce tracking.
@@ -144,7 +177,7 @@ Phase 7 MUST strictly preserve all 24 security invariants:
 
 ---
 
-## 10. Trust Boundaries
+## 11. Trust Boundaries
 
 ```text
 Untrusted Input (User / AI / Trigger)
@@ -167,7 +200,7 @@ Untrusted Input (User / AI / Trigger)
 
 ---
 
-## 11. Authorization Model
+## 12. Authorization Model
 
 Authorization uses a multi-tier structure:
 - **Policy Validation**: Evaluates target server environment, action risk tier, allowed parameter patterns, and blast-radius limits.
@@ -176,7 +209,7 @@ Authorization uses a multi-tier structure:
 
 ---
 
-## 12. Permission / RBAC Implications
+## 13. Permission / RBAC Implications
 
 Phase 7 introduces four new granular RBAC permissions:
 
@@ -193,15 +226,15 @@ Default Role Mapping:
 
 ---
 
-## 13. Approval Model
+## 14. Approval Model
 
-- **Low-Risk / Autonomous Policy**: Small diagnostic or service health check actions may execute automatically if an explicit `policy_autonomous` rule exists and server risk environment is `non-production`.
+- **Low-Risk / Autonomous Policy**: Small diagnostic or service health check actions may execute automatically ONLY if an explicit `policy_autonomous` rule exists AND server `autonomous_remediation_enabled = 1` AND target environment is `non-production`.
 - **Medium / High-Risk Policy**: Requires explicit human authorization (`human_approval`).
 - **Critical / Break-Glass Policy**: Requires multi-person authorization (`multi_person_approval`) where two separate authorized users sign the payload digest.
 
 ---
 
-## 14. Separation-of-Duties Requirements
+## 15. Separation-of-Duties Requirements
 
 For any action requiring human approval:
 - The system checks `requester_principal_id != approver_principal_id`.
@@ -210,7 +243,7 @@ For any action requiring human approval:
 
 ---
 
-## 15. Payload-Binding Requirements
+## 16. Payload-Binding Requirements
 
 Approvals sign a SHA-256 digest computed over the canonical JSON representation of:
 - `server_id`
@@ -224,7 +257,7 @@ If any field is altered prior to execution, digest verification fails and execut
 
 ---
 
-## 16. Precondition Model
+## 17. Precondition Model
 
 Immediately before opening SSH, the `PreconditionChecker` re-reads authoritative target state:
 1. Target server is enabled and not in maintenance lock.
@@ -236,7 +269,7 @@ If any precondition check fails, state transitions to `precondition_failed` and 
 
 ---
 
-## 17. Proposed Execution Lifecycle / State Machine
+## 18. Execution Lifecycle & State Machine
 
 ```text
 [Submitted]
@@ -271,22 +304,22 @@ If any precondition check fails, state transitions to `precondition_failed` and 
 
 ---
 
-## 18. Execution Idempotency
+## 19. Execution Idempotency
 
 - Every `ActionRequest` generates a unique UUID `request_id`.
-- Action specifications must explicitly define idempotency properties (e.g., `systemctl restart service` is idempotent, whereas appending text to a file is non-idempotent and restricted).
+- Action specifications must explicitly define idempotency properties (`restart_service` is idempotent).
 - Non-idempotent actions enforce single-use replay protection.
 
 ---
 
-## 19. Duplicate-Execution Prevention
+## 20. Duplicate-Execution Prevention
 
 - SQLite table `action_executions` enforces a unique constraint on `(server_id, payload_digest, execution_nonce)`.
 - If a client attempts to submit or execute a duplicate payload while an execution is pending or running, the repository returns `ErrConflict`.
 
 ---
 
-## 20. Per-Server Serialization
+## 21. Per-Server Serialization
 
 - Reuses `internal/jobs` per-server lock infrastructure.
 - Only one mutating operation (job or action) can hold the server lock simultaneously.
@@ -294,21 +327,16 @@ If any precondition check fails, state transitions to `precondition_failed` and 
 
 ---
 
-## 21. Concurrency Model
+## 22. Implementation Defaults (Timeouts & Concurrency)
 
-- Worker pool handles execution background tasks with a global max concurrency limit (default: 4 concurrent SSH action executions across all servers).
-- Per-server concurrency limit: strictly 1.
+The following parameters are classified as **IMPLEMENTATION DEFAULTS**:
 
----
-
-## 22. Timeout Semantics
-
-- Context timeout defaults:
-  - Precondition check: 10 seconds.
-  - SSH command execution: 60 seconds.
-  - Post-action verification: 30 seconds.
-  - Overall pipeline deadline: 120 seconds.
-- If timeout occurs, context is canceled, SSH channel is closed, and state is set to `timed_out`.
+- **Overall Pipeline Context Deadline**: 120 seconds.
+- **SSH Execution Context Deadline**: 60 seconds.
+- **Precondition Check Context Deadline**: 10 seconds.
+- **Post-Action Verification Context Deadline**: 30 seconds.
+- **Global Concurrent Action Executions**: 4 concurrent SSH action executions across all servers.
+- **Per-Server Concurrent Mutating Operations**: Strictly 1.
 
 ---
 
@@ -360,7 +388,7 @@ If any precondition check fails, state transitions to `precondition_failed` and 
 
 ## 29. Rollback Model
 
-- If verification yields `Unchanged`, `Worse`, or `VerificationFailed`, and the policy registered a rollback command (e.g., `systemctl undo` or restoring backup config), `RollbackExecutor` runs.
+- If verification yields `Unchanged`, `Worse`, or `VerificationFailed`, and the policy registered a static rollback command, `RollbackExecutor` runs.
 - Rollback execution follows the exact same safety pipeline (pre-audit, SSH execution, audit logging).
 
 ---
@@ -412,11 +440,12 @@ Appends immutable audit entries to `audit_logs` and `action_audits`:
 
 ## 36. Store / Persistence Requirements
 
-Migration `0013_controlled_actions.sql` will add four new SQLite tables:
-1. `action_policies`: Policy definitions, risk tiers, allowlists, CIDR rules, and approval requirements.
-2. `action_requests`: Action proposal details, parameters, target server, requester, status.
-3. `action_approvals`: Approval signatures, approver IDs, payload digests, expiration timestamps.
-4. `action_executions`: Execution lifecycle state, nonces, start/end timestamps, stdout/stderr ciphertext, verification results, rollback state.
+Migration `0013_controlled_actions.sql` will add four new SQLite tables and update `servers`:
+1. `ALTER TABLE servers ADD COLUMN autonomous_remediation_enabled INTEGER NOT NULL DEFAULT 0 CHECK(autonomous_remediation_enabled IN (0,1));`
+2. `action_policies`: Policy definitions, risk tiers, allowlists, CIDR rules, and approval requirements.
+3. `action_requests`: Action proposal details, parameters, target server, requester, status.
+4. `action_approvals`: Approval signatures, approver IDs, payload digests, expiration timestamps.
+5. `action_executions`: Execution lifecycle state, nonces, start/end timestamps, stdout/stderr ciphertext, verification results, rollback state.
 
 ---
 
@@ -453,7 +482,7 @@ New MCP tools exposed to AI clients:
 ## 40. Web UI Implications
 
 - New **Actions & Remediation** tab in server details modal.
-- Exposes Pending Approvals queue, Action Execution History, Verification Status, and Approval Modal for operators.
+- Exposes Pending Approvals queue, Action Execution History, Verification Status, Autonomous Opt-In Toggle, and Approval Modal for operators.
 - Separation-of-duties enforcement: "Approve" button disabled for operator's own requests.
 
 ---
@@ -499,7 +528,7 @@ Phase 7 implementation requires a 100% pass rate across a comprehensive test mat
 - Policy matching logic (allow, deny, human_approval, autonomous).
 - Separation of duties logic (`requester == approver` rejection).
 - Payload SHA-256 digest generation and verification.
-- Action request parameter validation and allowlist filtering.
+- Action request parameter validation and allowlist filtering for `restart_service`.
 - Replay nonce check and duplicate suppression.
 
 ---
@@ -548,35 +577,39 @@ Phase 7 implementation requires a 100% pass rate across a comprehensive test mat
 3. Every SSH action execution writes a pre-audit log entry prior to dialing SSH.
 4. If pre-audit write fails, execution fails closed.
 5. Multi-person approval and separation-of-duties are strictly enforced.
-6. AI reasoning recommendations cannot execute directly without passing through policy and approval gates.
-7. `go test -count=1 ./...` and `go vet ./...` pass with 0 errors.
+6. Initial execution surface is restricted to `restart_service` with human approval.
+7. Autonomous remediation is disabled by default and enforces per-server opt-in.
+8. AI reasoning recommendations cannot execute directly without passing through policy and approval gates.
+9. `go test -count=1 ./...` and `go vet ./...` pass with 0 errors.
 
 ---
 
 ## 52. Definition of Done
 
 - All 51 acceptance criteria met.
-- Zero race conditions detected via `go test -race`.
 - All new code formatted with `gofmt`.
 - All security negative tests pass.
 - Documentation updated across `README.md`, `SECURITY.md`, and `docs/`.
 
 ---
 
-## 53. Known Ambiguities Requiring User Decision
+## 53. Resolution of Spec Ambiguities
 
-1. **Autonomous Remediation Enablement**: Should policy-autonomous execution for low-risk actions (e.g., service restart in dev environment) be enabled by default, or remain opt-in per server? *(Recommendation: Default to opt-in per server)*.
-2. **Rollback Command Registration**: Should rollback commands be specified statically inside the policy definition, or dynamically attached to the action request? *(Recommendation: Statically defined in policy to prevent arbitrary rollback commands)*.
+All material design decisions have been resolved:
+- **Autonomous Remediation**: Disabled by default. Opt-in per target server required in database.
+- **Rollback Specification**: Trusted, typed, predefined, server-side controlled in policy. Dynamic untrusted rollbacks prohibited.
+- **Initial Executable Surface**: `restart_service` ONLY, requiring human approval.
+- **Zero Open Questions**: No TBDs or unresolved design decisions remain in this specification.
 
 ---
 
 ## 54. Recommended Implementation Sequence
 
-To ensure reviewable, dependency-aware progress, Phase 7 implementation should be executed in 5 distinct stages:
+Phase 7 implementation is divided into 5 reviewable, dependency-aware stages:
 
 ### Stage 1: Domain Models & Database Persistence
 - Implement Migration `0013_controlled_actions.sql`.
-- Add domain types, errors, and SQLite store methods for action requests, policies, approvals, and executions.
+- Add domain types, errors, and SQLite store methods for action requests, policies, approvals, executions, and server opt-in.
 - Unit test store persistence and migration upgrade.
 
 ### Stage 2: Policy Engine & Approval Pipeline
@@ -585,7 +618,7 @@ To ensure reviewable, dependency-aware progress, Phase 7 implementation should b
 - Add security negative unit tests.
 
 ### Stage 3: SSH Executor & Pre-Audit Pipeline
-- Implement `actions.Executor` using `sshx.Runner` and `actions.PreconditionChecker`.
+- Implement `actions.Executor` for `restart_service` using `sshx.Runner` and `actions.PreconditionChecker`.
 - Wire synchronous pre-execution audit logging into `actions.AuditRecorder`.
 - Add mock SSH integration tests verifying fail-closed behavior on audit error.
 
@@ -597,5 +630,5 @@ To ensure reviewable, dependency-aware progress, Phase 7 implementation should b
 ### Stage 5: REST API, MCP Server & Web UI Surfaces
 - Add REST API endpoints under `/api/actions`.
 - Add MCP tools `action_request_propose`, `action_status_get`, `action_list`.
-- Add Web UI Actions tab to server details modal.
+- Add Web UI Actions tab and server opt-in toggle to server details modal.
 - Perform end-to-end acceptance testing.
