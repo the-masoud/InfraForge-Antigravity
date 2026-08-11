@@ -74,7 +74,7 @@ func TestConfigCheckAndMigrationCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.CurrentVersion != status.LatestVersion || status.CurrentVersion != 12 {
+	if status.CurrentVersion != status.LatestVersion || status.CurrentVersion != 13 {
 		t.Fatalf("unexpected migration status: %+v", status)
 	}
 }
