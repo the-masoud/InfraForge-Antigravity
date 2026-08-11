@@ -110,18 +110,20 @@ func (v *DefaultPolicyValidator) ValidatePolicy(ctx context.Context, req domain.
 	if err != nil {
 		// Default fail-closed policy requiring human approval
 		policy = domain.ActionPolicy{
-			PolicyID:             policyID,
-			Mode:                 domain.ActionPolicyHumanApproval,
-			AllowedActions:       []domain.ActionType{domain.ActionRestartService},
-			AllowedServerIDs:     []int64{req.Target.ServerID},
-			RequiredPermission:   "actions.execute",
-			MaximumRisk:          domain.ActionRiskHigh,
-			MaxTargets:           1,
-			MaxConcurrency:       1,
-			MaxTimeout:           2 * time.Minute,
-			Rollback:             domain.RollbackOptional,
-			ParameterConstraints: []domain.ActionParameterConstraint{{Name: "service_name", AllowedTypes: []domain.ActionParameterType{domain.ActionParameterString}}},
-			SafetyRules:          []string{"default-safety-rule"},
+			PolicyID:               policyID,
+			Mode:                   domain.ActionPolicyHumanApproval,
+			AllowedActions:         []domain.ActionType{domain.ActionRestartService},
+			AllowedServerIDs:       []int64{req.Target.ServerID},
+			RequiredPermission:     "actions.execute",
+			MaximumRisk:            domain.ActionRiskHigh,
+			MaxTargets:             1,
+			MaxConcurrency:         1,
+			MaxExecutionsPerWindow: 5,
+			ExecutionWindow:        time.Hour,
+			MaxTimeout:             2 * time.Minute,
+			Rollback:               domain.RollbackOptional,
+			ParameterConstraints:   []domain.ActionParameterConstraint{{Name: "service_name", AllowedTypes: []domain.ActionParameterType{domain.ActionParameterString}}},
+			SafetyRules:            []string{"default-safety-rule"},
 		}
 	}
 
@@ -162,6 +164,14 @@ type DefaultAuthorizer struct{}
 
 func NewAuthorizer() *DefaultAuthorizer {
 	return &DefaultAuthorizer{}
+}
+
+func (a *DefaultAuthorizer) Authorize(ctx context.Context, req domain.ActionRequest, policy domain.ActionPolicy) (domain.AuthorizationDecision, error) {
+	mode := policy.Mode
+	if mode == "" {
+		mode = domain.ActionPolicyHumanApproval
+	}
+	return a.AuthorizeDecision(ctx, req, policy, "system-requester", "system-approver", "policy default authorization", mode)
 }
 
 func (a *DefaultAuthorizer) AuthorizeDecision(ctx context.Context, req domain.ActionRequest, policy domain.ActionPolicy, requesterID, approverID, reason string, mode domain.ActionPolicyMode) (domain.AuthorizationDecision, error) {

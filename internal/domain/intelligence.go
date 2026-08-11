@@ -140,6 +140,7 @@ type ActionPolicy struct {
 	ValidUntil             *time.Time
 	MaxTimeout             time.Duration
 	Rollback               RollbackPolicy
+	StaticRollbackCommand  string
 	Verification           ActionVerificationPolicy
 	SafetyRules            []string
 	AutonomousConditions   []string
