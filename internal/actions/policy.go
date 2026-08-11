@@ -45,31 +45,27 @@ func ValidateServiceName(name string) error {
 	return nil
 }
 
-// ComputeIntentDigest computes a deterministic SHA-256 hash of canonical ActionRequest parameters.
+// ComputeIntentDigest computes the authoritative SHA-256 hash of ActionRequest parameters.
 func ComputeIntentDigest(req domain.ActionRequest) string {
-	paramsJSON, _ := json.Marshal(req.Parameters)
-	raw := fmt.Sprintf("%d:%s:%s:%s:%s",
-		req.Target.ServerID,
-		req.Type,
-		req.Target.Resource,
-		string(paramsJSON),
-		req.ExpectedResult,
-	)
-	hash := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(hash[:])
+	digest, err := domain.ActionRequestDigest(req)
+	if err != nil {
+		paramsJSON, _ := json.Marshal(req.Parameters)
+		raw := fmt.Sprintf("%d:%s:%s:%s:%s", req.Target.ServerID, req.Type, req.Target.Resource, string(paramsJSON), req.ExpectedResult)
+		hash := sha256.Sum256([]byte(raw))
+		return "sha256:" + hex.EncodeToString(hash[:])
+	}
+	return digest
 }
 
-// ComputePolicyDigest computes a deterministic SHA-256 hash of ActionPolicy content.
+// ComputePolicyDigest computes the authoritative SHA-256 hash of ActionPolicy content.
 func ComputePolicyDigest(policy domain.ActionPolicy) string {
-	raw := fmt.Sprintf("%s:%s:%s:%s:%d",
-		policy.PolicyID,
-		policy.Mode,
-		policy.RequiredPermission,
-		policy.MaximumRisk,
-		policy.MaxTimeout,
-	)
-	hash := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(hash[:])
+	digest, err := domain.ActionPolicyDigest(policy)
+	if err != nil {
+		raw := fmt.Sprintf("%s:%s:%s:%s:%d", policy.PolicyID, policy.Mode, policy.RequiredPermission, policy.MaximumRisk, policy.MaxTimeout)
+		hash := sha256.Sum256([]byte(raw))
+		return "sha256:" + hex.EncodeToString(hash[:])
+	}
+	return digest
 }
 
 // StoreReader abstracts store methods needed by actions policy engine.
@@ -114,16 +110,18 @@ func (v *DefaultPolicyValidator) ValidatePolicy(ctx context.Context, req domain.
 	if err != nil {
 		// Default fail-closed policy requiring human approval
 		policy = domain.ActionPolicy{
-			PolicyID:           policyID,
-			Mode:               domain.ActionPolicyHumanApproval,
-			AllowedActions:     []domain.ActionType{domain.ActionRestartService},
-			AllowedServerIDs:   []int64{req.Target.ServerID},
-			RequiredPermission: "actions.execute",
-			MaximumRisk:        domain.ActionRiskHigh,
-			MaxTargets:         1,
-			MaxConcurrency:     1,
-			MaxTimeout:         2 * time.Minute,
-			Rollback:           domain.RollbackOptional,
+			PolicyID:             policyID,
+			Mode:                 domain.ActionPolicyHumanApproval,
+			AllowedActions:       []domain.ActionType{domain.ActionRestartService},
+			AllowedServerIDs:     []int64{req.Target.ServerID},
+			RequiredPermission:   "actions.execute",
+			MaximumRisk:          domain.ActionRiskHigh,
+			MaxTargets:           1,
+			MaxConcurrency:       1,
+			MaxTimeout:           2 * time.Minute,
+			Rollback:             domain.RollbackOptional,
+			ParameterConstraints: []domain.ActionParameterConstraint{{Name: "service_name", AllowedTypes: []domain.ActionParameterType{domain.ActionParameterString}}},
+			SafetyRules:          []string{"default-safety-rule"},
 		}
 	}
 
