@@ -70,3 +70,29 @@ func TestActionsRequestEndpointValidation(t *testing.T) {
 		t.Fatalf("expected 202 Accepted for valid request proposal, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestApproveAndExecuteActionEndpoints(t *testing.T) {
+	server := &Server{store: observabilityRepository{}}
+
+	// 1. Separation of duties: Requester cannot approve own action
+	requesterActor := domain.Actor{Type: "user", ID: 1, Permissions: map[string]bool{"actions.approve": true}, Username: "test"}
+	req := httptest.NewRequest(http.MethodPost, "/api/actions/req-1/approve", strings.NewReader(`{"reason":"self approval"}`))
+	req.SetPathValue("id", "req-1")
+	req = req.WithContext(identity.WithActor(context.Background(), requesterActor))
+	rec := httptest.NewRecorder()
+	server.approveAction(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden on self-approval, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Different approver with actions.approve permission can approve
+	approverActor := domain.Actor{Type: "user", ID: 2, Permissions: map[string]bool{"actions.approve": true}, Username: "lead-operator"}
+	req = httptest.NewRequest(http.MethodPost, "/api/actions/req-1/approve", strings.NewReader(`{"reason":"valid approval"}`))
+	req.SetPathValue("id", "req-1")
+	req = req.WithContext(identity.WithActor(context.Background(), approverActor))
+	rec = httptest.NewRecorder()
+	server.approveAction(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on valid approval, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}

@@ -193,3 +193,117 @@ func (s *Server) setServerAutonomy(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server_id": serverID, "autonomous_remediation_enabled": payload.Enabled})
 }
+
+// approveAction handles POST /api/actions/{id}/approve
+func (s *Server) approveAction(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.approve required"})
+		return
+	}
+
+	requestID := r.PathValue("id")
+	req, requester, status, err := s.store.GetActionRequest(ctx, requestID)
+	if err != nil {
+		if errors.Is(err, store.ErrActionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "action request not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	if status != "submitted" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "action is not in submitted state"})
+		return
+	}
+
+	// Enforcement of Separation of Duties: Requester cannot approve own action request
+	if requester == actor.Username {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": actions.ErrSeparationOfDuties.Error()})
+		return
+	}
+
+	var payload struct {
+		Reason string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&payload)
+	if payload.Reason == "" {
+		payload.Reason = "approved via REST API"
+	}
+
+	now := time.Now().UTC()
+	intentDigest, _ := domain.ActionRequestDigest(req)
+	decision := domain.AuthorizationDecision{
+		DecisionID:   "dec-" + requestID,
+		Approved:     true,
+		Reason:       payload.Reason,
+		Authority:    actor.Username,
+		Mode:         domain.ActionPolicyHumanApproval,
+		IntentDigest: intentDigest,
+		PolicyDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Replay:       domain.AuthorizationOneTime,
+		DecidedAt:    now,
+		ExpiresAt:    now.Add(time.Hour),
+	}
+
+	if err := s.store.SaveActionApproval(ctx, decision, requestID, "policy-default"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	_ = s.store.UpdateActionRequestStatus(ctx, requestID, "authorized")
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "request_id": requestID, "status": "authorized"})
+}
+
+// executeAction handles POST /api/actions/{id}/execute
+func (s *Server) executeAction(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.execute") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.execute required"})
+		return
+	}
+
+	requestID := r.PathValue("id")
+	req, requester, status, err := s.store.GetActionRequest(ctx, requestID)
+	if err != nil {
+		if errors.Is(err, store.ErrActionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "action request not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	if status != "authorized" && status != "submitted" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "action is not in authorized or submitted state"})
+		return
+	}
+
+	if s.actionEngine == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "action engine not configured"})
+		return
+	}
+
+	execRes, verifRes, err := s.actionEngine.SubmitAndExecute(ctx, req, requester, actor.Username, "executed via REST API")
+	if err != nil {
+		if errors.Is(err, actions.ErrSeparationOfDuties) || errors.Is(err, actions.ErrPolicyDenied) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "execution": execRes, "verification": verifRes})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "request_id": requestID, "execution": execRes, "verification": verifRes})
+}

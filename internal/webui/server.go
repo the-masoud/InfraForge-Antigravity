@@ -49,6 +49,8 @@ type repository interface {
 	CreateActionRequest(context.Context, domain.ActionRequest, string, string) error
 	GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error)
 	ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error)
+	SaveActionApproval(context.Context, domain.AuthorizationDecision, string, string) error
+	UpdateActionRequestStatus(context.Context, string, string) error
 	SetServerAutonomousRemediation(context.Context, int64, bool) error
 }
 
@@ -172,6 +174,8 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /api/servers/{id}/actions/request", s.requestServerAction)
 	mux.HandleFunc("GET /api/servers/{id}/actions", s.listServerActions)
 	mux.HandleFunc("GET /api/actions/{id}", s.getAction)
+	mux.HandleFunc("POST /api/actions/{id}/approve", s.approveAction)
+	mux.HandleFunc("POST /api/actions/{id}/execute", s.executeAction)
 	mux.HandleFunc("POST /api/servers/{id}/autonomy", s.setServerAutonomy)
 	mux.HandleFunc("GET /api/servers/{id}/report", s.serverReport)
 	mux.HandleFunc("GET /api/audit", s.listAudit)

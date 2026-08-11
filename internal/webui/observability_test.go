@@ -42,10 +42,16 @@ func (observabilityRepository) CreateActionRequest(context.Context, domain.Actio
 	return nil
 }
 func (observabilityRepository) GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error) {
-	return domain.ActionRequest{}, "", "", nil
+	return domain.ActionRequest{Target: domain.ActionTarget{ServerID: 1}}, "test", "submitted", nil
 }
 func (observabilityRepository) ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error) {
 	return nil, nil
+}
+func (observabilityRepository) SaveActionApproval(context.Context, domain.AuthorizationDecision, string, string) error {
+	return nil
+}
+func (observabilityRepository) UpdateActionRequestStatus(context.Context, string, string) error {
+	return nil
 }
 func (observabilityRepository) SetServerAutonomousRemediation(context.Context, int64, bool) error {
 	return nil
