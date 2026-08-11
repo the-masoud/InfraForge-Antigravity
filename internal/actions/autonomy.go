@@ -17,6 +17,8 @@ type AutonomyStore interface {
 	GetServerAutonomyMode(ctx context.Context, serverID int64) (domain.AutonomyMode, error)
 	GetServer(ctx context.Context, serverID int64) (domain.Server, error)
 	SaveAutonomousDecision(ctx context.Context, dec domain.AutonomousDecision) error
+	GetServerAutonomySuspension(ctx context.Context, serverID int64) (bool, *time.Time, error)
+	IsMaintenanceWindowActive(ctx context.Context, serverID int64) (bool, error)
 }
 
 func NewAutonomyEngine(catalog *Catalog, store AutonomyStore) *AutonomyEngine {
@@ -85,6 +87,42 @@ func (e *AutonomyEngine) EvaluateAutonomousEligibility(
 			DecisionCode:       domain.DecisionDeny,
 			ReasonCode:         "ATTEMPT_LIMIT_EXCEEDED",
 			ReasonSummary:      "incident has already consumed its single permitted autonomous remediation attempt",
+			ProposedActionType: proposedActionType,
+			WouldExecute:       false,
+			CreatedAt:          now,
+		}
+		_ = e.store.SaveAutonomousDecision(ctx, dec)
+		return dec, nil
+	}
+
+	// Gate 4: Circuit breaker safety suspension check
+	if suspended, until, err := e.store.GetServerAutonomySuspension(ctx, inc.ServerID); err == nil && suspended {
+		dec := domain.AutonomousDecision{
+			DecisionID:         decisionID,
+			IncidentID:         inc.IncidentID,
+			ServerID:           inc.ServerID,
+			AutonomyMode:       mode,
+			DecisionCode:       domain.DecisionDeny,
+			ReasonCode:         "CIRCUIT_BREAKER_SUSPENDED",
+			ReasonSummary:      fmt.Sprintf("autonomous remediation is suspended on server %d until %v due to safety circuit breaker", inc.ServerID, until),
+			ProposedActionType: proposedActionType,
+			WouldExecute:       false,
+			CreatedAt:          now,
+		}
+		_ = e.store.SaveAutonomousDecision(ctx, dec)
+		return dec, nil
+	}
+
+	// Gate 5: Maintenance window schedule check
+	if active, err := e.store.IsMaintenanceWindowActive(ctx, inc.ServerID); err == nil && !active {
+		dec := domain.AutonomousDecision{
+			DecisionID:         decisionID,
+			IncidentID:         inc.IncidentID,
+			ServerID:           inc.ServerID,
+			AutonomyMode:       mode,
+			DecisionCode:       domain.DecisionDeny,
+			ReasonCode:         "MAINTENANCE_WINDOW_INACTIVE",
+			ReasonSummary:      fmt.Sprintf("target server %d is outside scheduled maintenance window", inc.ServerID),
 			ProposedActionType: proposedActionType,
 			WouldExecute:       false,
 			CreatedAt:          now,

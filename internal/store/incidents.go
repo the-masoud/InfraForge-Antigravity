@@ -277,3 +277,146 @@ func (s *Store) RejectActionRequest(ctx context.Context, requestID, actorID, rea
 	}
 	return nil
 }
+
+func (s *Store) ResetServerAutonomySuspension(ctx context.Context, serverID int64) error {
+	query := `UPDATE servers SET autonomy_suspended_until = NULL WHERE id = ?`
+	res, err := s.db.ExecContext(ctx, query, serverID)
+	if err != nil {
+		return fmt.Errorf("reset autonomy suspension: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetServerAutonomySuspendedUntil(ctx context.Context, serverID int64, until time.Time) error {
+	query := `UPDATE servers SET autonomy_suspended_until = ? WHERE id = ?`
+	res, err := s.db.ExecContext(ctx, query, until.UTC().Format(time.RFC3339), serverID)
+	if err != nil {
+		return fmt.Errorf("set autonomy suspension: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetServerAutonomySuspension(ctx context.Context, serverID int64) (bool, *time.Time, error) {
+	query := `SELECT autonomy_suspended_until FROM servers WHERE id = ?`
+	var untilStr sql.NullString
+	err := s.db.QueryRowContext(ctx, query, serverID).Scan(&untilStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil, ErrNotFound
+		}
+		return false, nil, fmt.Errorf("get autonomy suspension: %w", err)
+	}
+
+	if !untilStr.Valid || untilStr.String == "" {
+		return false, nil, nil
+	}
+
+	until, err := time.Parse(time.RFC3339, untilStr.String)
+	if err != nil {
+		return false, nil, nil
+	}
+
+	if time.Now().UTC().Before(until) {
+		return true, &until, nil
+	}
+	return false, &until, nil
+}
+
+func (s *Store) CreateMaintenanceWindow(ctx context.Context, win domain.MaintenanceWindow) error {
+	query := `
+		INSERT INTO maintenance_windows (window_id, server_id, name, start_time, end_time, timezone, enabled, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	now := time.Now().UTC()
+	if win.CreatedAt.IsZero() {
+		win.CreatedAt = now
+	}
+	enabledInt := 0
+	if win.Enabled {
+		enabledInt = 1
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
+		win.WindowID, win.ServerID, win.Name,
+		win.StartTime.Format(time.RFC3339), win.EndTime.Format(time.RFC3339),
+		win.Timezone, enabledInt, win.CreatedAt.Format(time.RFC3339),
+	)
+	if err != nil {
+		return fmt.Errorf("create maintenance window: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ListMaintenanceWindows(ctx context.Context, serverID int64) ([]domain.MaintenanceWindow, error) {
+	var query string
+	var args []any
+	if serverID > 0 {
+		query = `SELECT window_id, server_id, name, start_time, end_time, timezone, enabled, created_at FROM maintenance_windows WHERE server_id = ? ORDER BY start_time ASC`
+		args = append(args, serverID)
+	} else {
+		query = `SELECT window_id, server_id, name, start_time, end_time, timezone, enabled, created_at FROM maintenance_windows ORDER BY start_time ASC`
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list maintenance windows: %w", err)
+	}
+	defer rows.Close()
+
+	var list []domain.MaintenanceWindow
+	for rows.Next() {
+		var win domain.MaintenanceWindow
+		var startStr, endStr, createdStr string
+		var enabledInt int
+
+		if err := rows.Scan(&win.WindowID, &win.ServerID, &win.Name, &startStr, &endStr, &win.Timezone, &enabledInt, &createdStr); err != nil {
+			return nil, fmt.Errorf("scan maintenance window row: %w", err)
+		}
+		win.StartTime, _ = time.Parse(time.RFC3339, startStr)
+		win.EndTime, _ = time.Parse(time.RFC3339, endStr)
+		win.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
+		win.Enabled = enabledInt == 1
+		list = append(list, win)
+	}
+	return list, nil
+}
+
+func (s *Store) DeleteMaintenanceWindow(ctx context.Context, windowID string) error {
+	query := `DELETE FROM maintenance_windows WHERE window_id = ?`
+	res, err := s.db.ExecContext(ctx, query, windowID)
+	if err != nil {
+		return fmt.Errorf("delete maintenance window: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) IsMaintenanceWindowActive(ctx context.Context, serverID int64) (bool, error) {
+	windows, err := s.ListMaintenanceWindows(ctx, serverID)
+	if err != nil {
+		return false, err
+	}
+	if len(windows) == 0 {
+		// If no specific window is configured for the server, maintenance restriction is open by default
+		return true, nil
+	}
+
+	now := time.Now().UTC()
+	for _, win := range windows {
+		if win.Enabled && now.After(win.StartTime) && now.Before(win.EndTime) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

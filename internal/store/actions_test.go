@@ -21,7 +21,7 @@ func TestPhase7StorePersistenceAndAutonomy(t *testing.T) {
 
 	// Verify Schema 13
 	var version int
-	if err := repo.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 15 {
+	if err := repo.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 16 {
 		t.Fatalf("expected schema version 13, got %d (err: %v)", version, err)
 	}
 

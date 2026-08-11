@@ -40,10 +40,15 @@
         <p class="hero-copy">Keep SSH access in one encrypted vault. Inspect health here, then let MCP-compatible agents work through guarded tools.</p>
       </div>
       <div class="hero-actions">
-      <button class="button button-quiet" id="open-administration">Administration</button>
-      <button class="button button-primary" id="add-server">
-        <span aria-hidden="true">＋</span> Add server
-      </button></div>
+        <button class="button button-quiet" id="open-actions">Action Center</button>
+        <button class="button button-quiet" id="open-incidents">Incident Center</button>
+        <button class="button button-quiet" id="open-autonomy">Autonomy Control</button>
+        <button class="button button-quiet" id="open-maintenance-windows">Maintenance Windows</button>
+        <button class="button button-quiet" id="open-administration">Administration</button>
+        <button class="button button-primary" id="add-server">
+          <span aria-hidden="true">＋</span> Add server
+        </button>
+      </div>
     </section>
 
     <section class="stats" aria-label="Fleet status">
@@ -173,6 +178,53 @@
       </nav>
       <div class="administration-content" id="administration-content" aria-live="polite"></div>
       <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-admin-refresh>Refresh</button><button class="button button-primary" type="button" data-admin-close>Close</button></footer>
+    </div>
+  </dialog>
+
+  <dialog id="action-center-dialog" class="administration-dialog">
+    <div class="administration-modal">
+      <header class="dialog-header administration-header"><div><p class="eyebrow">CONTROL PLANE</p><h2>Action Center</h2><p class="details-subtitle">Trusted action requests, dry-run previews, approvals, executions, and verification outcomes.</p></div><button class="dialog-close" type="button" data-actions-close aria-label="Close">&times;</button></header>
+      <nav class="administration-tabs">
+        <button class="actions-tab active" data-actions-tab="all">All Requests</button>
+        <button class="actions-tab" data-actions-tab="submitted">Pending Approval</button>
+        <button class="actions-tab" data-actions-tab="authorized">Authorized</button>
+        <button class="actions-tab" data-actions-tab="completed">Completed</button>
+        <button class="actions-tab" data-actions-tab="rejected">Rejected</button>
+        <button class="actions-tab" data-actions-tab="catalog">Action Catalog</button>
+      </nav>
+      <div class="administration-content" id="action-center-content" aria-live="polite"></div>
+      <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-actions-refresh>Refresh</button><button class="button button-primary" type="button" data-actions-close>Close</button></footer>
+    </div>
+  </dialog>
+
+  <dialog id="incident-center-dialog" class="administration-dialog">
+    <div class="administration-modal">
+      <header class="dialog-header administration-header"><div><p class="eyebrow">CONTROL PLANE</p><h2>Incident Center</h2><p class="details-subtitle">Active incidents, deduplication status, timeline events, and autonomous decision history.</p></div><button class="dialog-close" type="button" data-incidents-close aria-label="Close">&times;</button></header>
+      <nav class="administration-tabs">
+        <button class="incidents-tab active" data-incidents-tab="all">All Incidents</button>
+        <button class="incidents-tab" data-incidents-tab="open">Open / Investigating</button>
+        <button class="incidents-tab" data-incidents-tab="remediating">Remediating</button>
+        <button class="incidents-tab" data-incidents-tab="escalated">Escalated</button>
+        <button class="incidents-tab" data-incidents-tab="resolved">Resolved</button>
+      </nav>
+      <div class="administration-content" id="incident-center-content" aria-live="polite"></div>
+      <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-incidents-refresh>Refresh</button><button class="button button-primary" type="button" data-incidents-close>Close</button></footer>
+    </div>
+  </dialog>
+
+  <dialog id="autonomy-control-dialog" class="administration-dialog">
+    <div class="administration-modal">
+      <header class="dialog-header administration-header"><div><p class="eyebrow">CONTROL PLANE</p><h2>Autonomy Control</h2><p class="details-subtitle">Server autonomy modes (OFF, SHADOW, ACTIVE), safety gates, and circuit breaker status.</p></div><button class="dialog-close" type="button" data-autonomy-close aria-label="Close">&times;</button></header>
+      <div class="administration-content" id="autonomy-control-content" aria-live="polite"></div>
+      <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-autonomy-refresh>Refresh</button><button class="button button-primary" type="button" data-autonomy-close>Close</button></footer>
+    </div>
+  </dialog>
+
+  <dialog id="maintenance-windows-dialog" class="administration-dialog">
+    <div class="administration-modal">
+      <header class="dialog-header administration-header"><div><p class="eyebrow">CONTROL PLANE</p><h2>Maintenance Windows</h2><p class="details-subtitle">Scheduled maintenance windows for high-risk and autonomous mutations.</p></div><button class="dialog-close" type="button" data-maintenance-close aria-label="Close">&times;</button></header>
+      <div class="administration-content" id="maintenance-windows-content" aria-live="polite"></div>
+      <footer class="dialog-footer administration-footer"><button class="button button-quiet" type="button" data-maintenance-refresh>Refresh</button><button class="button button-primary" type="button" data-maintenance-close>Close</button></footer>
     </div>
   </dialog>
 

@@ -472,7 +472,9 @@ func runHTTP(args []string) error {
 
 	autonomyEngine := actions.NewAutonomyEngine(actions.DefaultCatalog(), repository)
 	incidentEngine := incidents.NewIncidentEngine(repository, autonomyEngine, actionEngine)
-	_ = incidentEngine // Autonomy & Incident Engines initialized for continuous signal evaluation
+	incidentWorker := incidents.NewIncidentWorker(repository, incidentEngine, 30*time.Second, logger)
+	incidentWorker.Start(ctx)
+	defer incidentWorker.Stop()
 
 	web := webui.NewSecure(repository, sshManager, version, webui.SecurityOptions{
 		AdminToken: adminToken, MCPToken: mcpToken, AllowedNetworks: allowedNetworks,

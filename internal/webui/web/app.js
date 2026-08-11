@@ -1041,11 +1041,323 @@ dialog.addEventListener("close", clearServerSecrets);
 
 $("#login-form").addEventListener("submit", login);
 
+// Phase 8 & Phase 9 Control Plane UI Components
+const actionCenterDialog = $("#action-center-dialog");
+const incidentCenterDialog = $("#incident-center-dialog");
+const autonomyControlDialog = $("#autonomy-control-dialog");
+const maintenanceWindowsDialog = $("#maintenance-windows-dialog");
+
+$("#open-actions")?.addEventListener("click", () => openActionCenter());
+$("#open-incidents")?.addEventListener("click", () => openIncidentCenter());
+$("#open-autonomy")?.addEventListener("click", () => openAutonomyControl());
+$("#open-maintenance-windows")?.addEventListener("click", () => openMaintenanceWindows());
+
+document.querySelectorAll("[data-actions-close]").forEach(b => b.addEventListener("click", () => actionCenterDialog?.close()));
+document.querySelectorAll("[data-incidents-close]").forEach(b => b.addEventListener("click", () => incidentCenterDialog?.close()));
+document.querySelectorAll("[data-autonomy-close]").forEach(b => b.addEventListener("click", () => autonomyControlDialog?.close()));
+document.querySelectorAll("[data-maintenance-close]").forEach(b => b.addEventListener("click", () => maintenanceWindowsDialog?.close()));
+
+async function openActionCenter() {
+  if (!actionCenterDialog) return;
+  actionCenterDialog.showModal();
+  await renderActionCenter();
+}
+
+async function renderActionCenter() {
+  const container = $("#action-center-content");
+  if (!container) return;
+  container.innerHTML = `<div class="details-state">Loading action requests...</div>`;
+  try {
+    const res = await api("/api/servers/0/actions?limit=50");
+    const catalogRes = await api("/api/actions/catalog");
+    const actions = res.actions || [];
+    const catalog = catalogRes.catalog || [];
+
+    let html = `<div style="margin-bottom:1rem;display:flex;gap:1rem;align-items:center;">
+      <strong>Action Requests (${actions.length})</strong>
+      <button class="button button-quiet" onclick="renderActionCenter()">↻ Refresh</button>
+    </div>`;
+
+    if (actions.length === 0) {
+      html += `<p class="subtle">No action requests found.</p>`;
+    } else {
+      html += `<table class="admin-table"><thead><tr><th>ID</th><th>Server</th><th>Type</th><th>Risk</th><th>Status</th><th>Actions</th></tr></thead><tbody>`;
+      for (const a of actions) {
+        html += `<tr>
+          <td><code>${escapeHTML(a.request_id || a.RequestID)}</code></td>
+          <td>Server #${a.target?.server_id || a.Target?.ServerID}</td>
+          <td><code>${escapeHTML(a.type || a.Type)}</code></td>
+          <td><span class="badge">${escapeHTML(a.risk || a.Risk)}</span></td>
+          <td><strong>${escapeHTML(a.status || "submitted")}</strong></td>
+          <td style="display:flex;gap:0.5rem;">
+            ${(a.status === 'submitted') ? `<button class="button button-quiet" onclick="approveActionReq('${escapeHTML(a.request_id || a.RequestID)}')">Approve</button><button class="button button-quiet" onclick="rejectActionReq('${escapeHTML(a.request_id || a.RequestID)}')">Reject</button>` : ''}
+            ${(a.status === 'authorized') ? `<button class="button button-primary" onclick="executeActionReq('${escapeHTML(a.request_id || a.RequestID)}')">Execute</button>` : ''}
+          </td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+    }
+
+    html += `<h3 style="margin-top:1.5rem;">Trusted Action Catalog</h3><div class="compact-list">`;
+    for (const cat of catalog) {
+      html += `<div style="padding:0.5rem;border:1px solid rgba(255,255,255,0.1);border-radius:4px;margin-bottom:0.5rem;">
+        <strong>${escapeHTML(cat.display_name)}</strong> (<code>${escapeHTML(cat.action_type)}</code>)
+        <div><small>${escapeHTML(cat.description)} | Risk: ${escapeHTML(cat.risk_level)} | Autonomous: ${cat.autonomous_eligible ? 'YES' : 'NO'}</small></div>
+      </div>`;
+    }
+    html += `</div>`;
+
+    container.innerHTML = html;
+  } catch (err) {
+    container.innerHTML = `<div class="form-error">${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function approveActionReq(reqId) {
+  try {
+    await api(`/api/actions/${reqId}/approve`, { method: "POST", body: JSON.stringify({}) });
+    notify("Action approved");
+    renderActionCenter();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function rejectActionReq(reqId) {
+  const reason = prompt("Enter rejection reason:", "Rejected by operator");
+  if (!reason) return;
+  try {
+    await api(`/api/actions/${reqId}/reject`, { method: "POST", body: JSON.stringify({ reason }) });
+    notify("Action rejected");
+    renderActionCenter();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function executeActionReq(reqId) {
+  try {
+    await api(`/api/actions/${reqId}/execute`, { method: "POST", body: JSON.stringify({}) });
+    notify("Action execution completed");
+    renderActionCenter();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function openIncidentCenter() {
+  if (!incidentCenterDialog) return;
+  incidentCenterDialog.showModal();
+  await renderIncidentCenter();
+}
+
+async function renderIncidentCenter() {
+  const container = $("#incident-center-content");
+  if (!container) return;
+  container.innerHTML = `<div class="details-state">Loading incidents...</div>`;
+  try {
+    const res = await api("/api/incidents");
+    const incidents = res.incidents || [];
+    let html = `<div style="margin-bottom:1rem;display:flex;gap:1rem;align-items:center;">
+      <strong>Incidents (${incidents.length})</strong>
+      <button class="button button-quiet" onclick="renderIncidentCenter()">↻ Refresh</button>
+    </div>`;
+
+    if (incidents.length === 0) {
+      html += `<p class="subtle">No incidents recorded.</p>`;
+    } else {
+      html += `<table class="admin-table"><thead><tr><th>ID</th><th>Server</th><th>Resource</th><th>Severity</th><th>State</th><th>Attempts</th><th>Timeline</th></tr></thead><tbody>`;
+      for (const inc of incidents) {
+        html += `<tr>
+          <td><code>${escapeHTML(inc.incident_id)}</code></td>
+          <td>Server #${inc.server_id}</td>
+          <td><code>${escapeHTML(inc.resource)}</code></td>
+          <td><span class="badge">${escapeHTML(inc.severity)}</span></td>
+          <td><strong>${escapeHTML(inc.state)}</strong></td>
+          <td>${inc.autonomous_attempt_count}</td>
+          <td><button class="button button-quiet" onclick="viewTimeline('${escapeHTML(inc.incident_id)}')">View Timeline</button></td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+    }
+    container.innerHTML = html;
+  } catch (err) {
+    container.innerHTML = `<div class="form-error">${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function viewTimeline(incId) {
+  try {
+    const res = await api(`/api/incidents/${incId}/timeline`);
+    const events = res.timeline || [];
+    let msg = `Timeline for ${incId}:\n\n`;
+    for (const ev of events) {
+      msg += `[${ev.timestamp}] ${ev.actor_type.toUpperCase()}: ${ev.summary}\n`;
+    }
+    alert(msg);
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function openAutonomyControl() {
+  if (!autonomyControlDialog) return;
+  autonomyControlDialog.showModal();
+  await renderAutonomyControl();
+}
+
+async function renderAutonomyControl() {
+  const container = $("#autonomy-control-content");
+  if (!container) return;
+  container.innerHTML = `<div class="details-state">Loading autonomy configurations...</div>`;
+  try {
+    const serversRes = await api("/api/servers");
+    const servers = serversRes.servers || [];
+
+    let html = `<h3>Server Autonomy Modes</h3>
+    <p class="subtle">Configure autonomy mode per server: OFF (default), SHADOW (audit without SSH mutation), ACTIVE (bounded autonomous execution).</p>
+    <table class="admin-table"><thead><tr><th>Server ID</th><th>Name</th><th>Host</th><th>Autonomy Mode</th><th>Actions</th></tr></thead><tbody>`;
+
+    for (const s of servers) {
+      const modeRes = await api(`/api/servers/${s.id}/autonomy-mode`).catch(() => ({ autonomy_mode: 'off' }));
+      const currentMode = modeRes.autonomy_mode || 'off';
+
+      html += `<tr>
+        <td>#${s.id}</td>
+        <td><strong>${escapeHTML(s.name)}</strong></td>
+        <td><code>${escapeHTML(s.host)}</code></td>
+        <td><strong class="badge">${escapeHTML(currentMode.toUpperCase())}</strong></td>
+        <td style="display:flex;gap:0.5rem;">
+          <button class="button button-quiet" onclick="setAutonomyMode(${s.id}, 'off')">OFF</button>
+          <button class="button button-quiet" onclick="setAutonomyMode(${s.id}, 'shadow')">SHADOW</button>
+          <button class="button button-primary" onclick="setAutonomyMode(${s.id}, 'active')">ACTIVE</button>
+          <button class="button button-quiet" onclick="resetAutonomySuspension(${s.id})">Reset Circuit Breaker</button>
+        </td>
+      </tr>`;
+    }
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+  } catch (err) {
+    container.innerHTML = `<div class="form-error">${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function setAutonomyMode(serverId, mode) {
+  if (mode === 'active') {
+    if (!confirm(`Are you sure you want to activate ACTIVE autonomous remediation for server #${serverId}? Bounded mutations will execute automatically when safety gates pass.`)) return;
+  }
+  try {
+    await api(`/api/servers/${serverId}/autonomy-mode`, { method: "PUT", body: JSON.stringify({ autonomy_mode: mode }) });
+    notify(`Autonomy mode set to ${mode.toUpperCase()} for server #${serverId}`);
+    renderAutonomyControl();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function resetAutonomySuspension(serverId) {
+  try {
+    await api(`/api/servers/${serverId}/autonomy-reset`, { method: "POST", body: JSON.stringify({}) });
+    notify(`Circuit breaker safety suspension reset for server #${serverId}`);
+    renderAutonomyControl();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
+async function openMaintenanceWindows() {
+  if (!maintenanceWindowsDialog) return;
+  maintenanceWindowsDialog.showModal();
+  await renderMaintenanceWindows();
+}
+
+async function renderMaintenanceWindows() {
+  const container = $("#maintenance-windows-content");
+  if (!container) return;
+  container.innerHTML = `<div class="details-state">Loading maintenance windows...</div>`;
+  try {
+    const res = await api("/api/maintenance-windows");
+    const windows = res.maintenance_windows || [];
+
+    let html = `<div style="margin-bottom:1rem;display:flex;gap:1rem;align-items:center;">
+      <strong>Scheduled Maintenance Windows (${windows.length})</strong>
+      <button class="button button-quiet" onclick="renderMaintenanceWindows()">↻ Refresh</button>
+    </div>`;
+
+    if (windows.length === 0) {
+      html += `<p class="subtle">No maintenance windows configured.</p>`;
+    } else {
+      html += `<table class="admin-table"><thead><tr><th>ID</th><th>Server</th><th>Name</th><th>Start Time</th><th>End Time</th><th>Timezone</th><th>Actions</th></tr></thead><tbody>`;
+      for (const w of windows) {
+        html += `<tr>
+          <td><code>${escapeHTML(w.window_id)}</code></td>
+          <td>Server #${w.server_id}</td>
+          <td><strong>${escapeHTML(w.name)}</strong></td>
+          <td>${escapeHTML(w.start_time)}</td>
+          <td>${escapeHTML(w.end_time)}</td>
+          <td>${escapeHTML(w.timezone)}</td>
+          <td><button class="button button-quiet" onclick="deleteMaintenanceWindow('${escapeHTML(w.window_id)}')">Delete</button></td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+    }
+
+    html += `<h4 style="margin-top:1.5rem;">Add Maintenance Window</h4>
+    <form id="create-mw-form" style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;margin-top:0.5rem;">
+      <label><span>Server ID</span><input name="server_id" type="number" required value="1"></label>
+      <label><span>Window Name</span><input name="name" required placeholder="Weekly Maintenance"></label>
+      <label><span>Start Time (UTC)</span><input name="start_time" type="datetime-local" required></label>
+      <label><span>End Time (UTC)</span><input name="end_time" type="datetime-local" required></label>
+      <button class="button button-primary" type="submit" style="grid-column:span 2;">Save Maintenance Window</button>
+    </form>`;
+
+    container.innerHTML = html;
+
+    $("#create-mw-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const payload = {
+        server_id: Number(fd.get("server_id")),
+        name: fd.get("name"),
+        start_time: new Date(fd.get("start_time")).toISOString(),
+        end_time: new Date(fd.get("end_time")).toISOString(),
+        timezone: "UTC"
+      };
+      try {
+        await api("/api/maintenance-windows", { method: "POST", body: JSON.stringify(payload) });
+        notify("Maintenance window created");
+        renderMaintenanceWindows();
+      } catch (err) {
+        notify(err.message, "error");
+      }
+    });
+  } catch (err) {
+    container.innerHTML = `<div class="form-error">${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function deleteMaintenanceWindow(windowId) {
+  try {
+    await api(`/api/maintenance-windows/${windowId}`, { method: "DELETE" });
+    notify("Maintenance window deleted");
+    renderMaintenanceWindows();
+  } catch (err) {
+    notify(err.message, "error");
+  }
+}
+
 async function bootstrapUI() {
   try {
     const result = await api("/api/auth/me");
     showApplication(result.actor);
     await load();
+
+    // Check SPA path routing
+    const path = window.location.pathname;
+    if (path === "/actions") openActionCenter();
+    else if (path === "/incidents") openIncidentCenter();
+    else if (path === "/autonomy") openAutonomyControl();
+    else if (path === "/maintenance-windows") openMaintenanceWindows();
   } catch {
     showLogin();
   }

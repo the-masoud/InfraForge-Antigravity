@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/infraforge/infraforge/internal/domain"
 )
@@ -22,6 +23,14 @@ func (m *mockAutonomyStore) GetServer(ctx context.Context, serverID int64) (doma
 
 func (m *mockAutonomyStore) SaveAutonomousDecision(ctx context.Context, dec domain.AutonomousDecision) error {
 	return nil
+}
+
+func (m *mockAutonomyStore) GetServerAutonomySuspension(ctx context.Context, serverID int64) (bool, *time.Time, error) {
+	return false, nil, nil
+}
+
+func (m *mockAutonomyStore) IsMaintenanceWindowActive(ctx context.Context, serverID int64) (bool, error) {
+	return true, nil
 }
 
 func TestAutonomyEngineShadowAndActiveModes(t *testing.T) {

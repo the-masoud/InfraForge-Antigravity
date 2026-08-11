@@ -3,6 +3,7 @@ package webui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -528,4 +529,116 @@ func (s *Server) setServerAutonomyMode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server_id": serverID, "autonomy_mode": mode})
+}
+
+// resetServerAutonomySuspension handles POST /api/servers/{id}/autonomy-reset
+func (s *Server) resetServerAutonomySuspension(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	serverIDStr := r.PathValue("id")
+	serverID, err := strconv.ParseInt(serverIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid server id"})
+		return
+	}
+
+	if err := s.store.ResetServerAutonomySuspension(ctx, serverID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server_id": serverID, "status": "suspension_reset"})
+}
+
+// listMaintenanceWindows handles GET /api/maintenance-windows
+func (s *Server) listMaintenanceWindows(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.read") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.read required"})
+		return
+	}
+
+	serverIDStr := r.URL.Query().Get("server_id")
+	var serverID int64
+	if serverIDStr != "" {
+		serverID, _ = strconv.ParseInt(serverIDStr, 10, 64)
+	}
+
+	windows, err := s.store.ListMaintenanceWindows(ctx, serverID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"maintenance_windows": windows})
+}
+
+// createMaintenanceWindow handles POST /api/maintenance-windows
+func (s *Server) createMaintenanceWindow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	var win domain.MaintenanceWindow
+	if err := json.NewDecoder(r.Body).Decode(&win); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON payload"})
+		return
+	}
+
+	if win.WindowID == "" {
+		win.WindowID = fmt.Sprintf("mw-%d-%d", win.ServerID, time.Now().UTC().UnixNano())
+	}
+	if win.Timezone == "" {
+		win.Timezone = "UTC"
+	}
+	win.Enabled = true
+
+	if err := s.store.CreateMaintenanceWindow(ctx, win); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "maintenance_window": win})
+}
+
+// deleteMaintenanceWindow handles DELETE /api/maintenance-windows/{id}
+func (s *Server) deleteMaintenanceWindow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	windowID := r.PathValue("id")
+	if err := s.store.DeleteMaintenanceWindow(ctx, windowID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "window_id": windowID})
 }

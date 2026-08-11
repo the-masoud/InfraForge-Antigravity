@@ -37,7 +37,7 @@ func TestFreshDatabaseMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.CurrentVersion != 15 || status.LatestVersion != 15 || status.Fresh || len(status.Pending) != 0 {
+	if status.CurrentVersion != 16 || status.LatestVersion != 16 || status.Fresh || len(status.Pending) != 0 {
 		t.Fatalf("unexpected migration status: %+v", status)
 	}
 	if err := integrityCheck(ctx, repository.db); err != nil {
@@ -123,7 +123,7 @@ func TestAdoptPrototypeAndCreateBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	if manifest.SHA256 != actualHash || manifest.FromVersion != 1 ||
-		manifest.ToVersion != 15 || manifest.AppVersion != "test" {
+		manifest.ToVersion != 16 || manifest.AppVersion != "test" {
 		t.Fatalf("invalid backup manifest: %+v", manifest)
 	}
 	backupDB, err := openSQLite(backups[0], time.Second, false, true)

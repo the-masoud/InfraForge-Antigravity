@@ -3,6 +3,7 @@ package incidents
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/infraforge/infraforge/internal/actions"
 	"github.com/infraforge/infraforge/internal/domain"
@@ -67,6 +68,14 @@ func (m *mockIncidentStore) GetServerAutonomyMode(ctx context.Context, serverID 
 
 func (m *mockIncidentStore) SaveAutonomousDecision(ctx context.Context, dec domain.AutonomousDecision) error {
 	return nil
+}
+
+func (m *mockIncidentStore) GetServerAutonomySuspension(ctx context.Context, serverID int64) (bool, *time.Time, error) {
+	return false, nil, nil
+}
+
+func (m *mockIncidentStore) IsMaintenanceWindowActive(ctx context.Context, serverID int64) (bool, error) {
+	return true, nil
 }
 
 func TestIncidentEngineDeduplicationAndShadowMode(t *testing.T) {

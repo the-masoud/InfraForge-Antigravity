@@ -59,6 +59,10 @@ type repository interface {
 	GetServerAutonomyMode(context.Context, int64) (domain.AutonomyMode, error)
 	SetServerAutonomyMode(context.Context, int64, domain.AutonomyMode) error
 	IsServerAutonomousRemediationEnabled(context.Context, int64) (bool, error)
+	ResetServerAutonomySuspension(context.Context, int64) error
+	ListMaintenanceWindows(context.Context, int64) ([]domain.MaintenanceWindow, error)
+	CreateMaintenanceWindow(context.Context, domain.MaintenanceWindow) error
+	DeleteMaintenanceWindow(context.Context, string) error
 }
 
 type Server struct {
@@ -194,6 +198,15 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/incidents/{id}/timeline", s.getIncidentTimeline)
 	mux.HandleFunc("GET /api/servers/{id}/autonomy-mode", s.getServerAutonomyMode)
 	mux.HandleFunc("PUT /api/servers/{id}/autonomy-mode", s.setServerAutonomyMode)
+	mux.HandleFunc("POST /api/servers/{id}/autonomy-reset", s.resetServerAutonomySuspension)
+	mux.HandleFunc("GET /api/maintenance-windows", s.listMaintenanceWindows)
+	mux.HandleFunc("POST /api/maintenance-windows", s.createMaintenanceWindow)
+	mux.HandleFunc("DELETE /api/maintenance-windows/{id}", s.deleteMaintenanceWindow)
+
+	mux.HandleFunc("GET /actions", s.serveIndex)
+	mux.HandleFunc("GET /incidents", s.serveIndex)
+	mux.HandleFunc("GET /autonomy", s.serveIndex)
+	mux.HandleFunc("GET /maintenance-windows", s.serveIndex)
 	mux.HandleFunc("GET /api/servers/{id}/report", s.serverReport)
 	mux.HandleFunc("GET /api/audit", s.listAudit)
 	mux.HandleFunc("GET /api/users", s.listUsers)
@@ -255,6 +268,22 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	fileServer := http.FileServer(http.FS(webFS))
 	mux.Handle("GET /", fileServer)
 	return s.recover(s.requestIDs(s.securityHeaders(s.networkAccess(s.authenticate(s.csrf(mux))))))
+}
+
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
+	webFS, err := fs.Sub(assets, "web")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	content, err := fs.ReadFile(webFS, "index.html")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(content)
 }
 
 const sessionCookieName = "infraforge_session"

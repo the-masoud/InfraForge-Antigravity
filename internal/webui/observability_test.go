@@ -77,6 +77,18 @@ func (observabilityRepository) SetServerAutonomyMode(context.Context, int64, dom
 func (observabilityRepository) IsServerAutonomousRemediationEnabled(context.Context, int64) (bool, error) {
 	return false, nil
 }
+func (observabilityRepository) ResetServerAutonomySuspension(context.Context, int64) error {
+	return nil
+}
+func (observabilityRepository) ListMaintenanceWindows(context.Context, int64) ([]domain.MaintenanceWindow, error) {
+	return nil, nil
+}
+func (observabilityRepository) CreateMaintenanceWindow(context.Context, domain.MaintenanceWindow) error {
+	return nil
+}
+func (observabilityRepository) DeleteMaintenanceWindow(context.Context, string) error {
+	return nil
+}
 
 func TestObservabilityHandlersRequirePermissionAndPolicy(t *testing.T) {
 	server := &Server{store: observabilityRepository{}}
