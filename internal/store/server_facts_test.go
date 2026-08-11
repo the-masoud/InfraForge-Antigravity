@@ -231,7 +231,7 @@ func TestServerFactsMigrationFromVersion7(t *testing.T) {
 	}
 	defer repository.Close()
 	status, err := InspectMigrations(ctx, path, time.Second)
-	if err != nil || status.CurrentVersion != 13 || status.LatestVersion != 13 {
+	if err != nil || status.CurrentVersion != 15 || status.LatestVersion != 15 {
 		t.Fatalf("migration status=%+v err=%v", status, err)
 	}
 	var serverName, ruleName string

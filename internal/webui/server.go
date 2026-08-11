@@ -51,7 +51,14 @@ type repository interface {
 	ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error)
 	SaveActionApproval(context.Context, domain.AuthorizationDecision, string, string) error
 	UpdateActionRequestStatus(context.Context, string, string) error
+	RejectActionRequest(context.Context, string, string, string) error
 	SetServerAutonomousRemediation(context.Context, int64, bool) error
+	ListIncidents(context.Context, int64, int) ([]domain.Incident, error)
+	GetIncident(context.Context, string) (domain.Incident, error)
+	GetIncidentTimeline(context.Context, string) ([]domain.TimelineEvent, error)
+	GetServerAutonomyMode(context.Context, int64) (domain.AutonomyMode, error)
+	SetServerAutonomyMode(context.Context, int64, domain.AutonomyMode) error
+	IsServerAutonomousRemediationEnabled(context.Context, int64) (bool, error)
 }
 
 type Server struct {
@@ -176,9 +183,17 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("POST /api/servers/{id}/actions/request", s.requestServerAction)
 	mux.HandleFunc("GET /api/servers/{id}/actions", s.listServerActions)
 	mux.HandleFunc("GET /api/actions/{id}", s.getAction)
+	mux.HandleFunc("GET /api/actions/catalog", s.listCatalog)
+	mux.HandleFunc("POST /api/actions/preview", s.previewAction)
 	mux.HandleFunc("POST /api/actions/{id}/approve", s.approveAction)
+	mux.HandleFunc("POST /api/actions/{id}/reject", s.rejectAction)
 	mux.HandleFunc("POST /api/actions/{id}/execute", s.executeAction)
 	mux.HandleFunc("POST /api/servers/{id}/autonomy", s.setServerAutonomy)
+	mux.HandleFunc("GET /api/incidents", s.listIncidents)
+	mux.HandleFunc("GET /api/incidents/{id}", s.getIncident)
+	mux.HandleFunc("GET /api/incidents/{id}/timeline", s.getIncidentTimeline)
+	mux.HandleFunc("GET /api/servers/{id}/autonomy-mode", s.getServerAutonomyMode)
+	mux.HandleFunc("PUT /api/servers/{id}/autonomy-mode", s.setServerAutonomyMode)
 	mux.HandleFunc("GET /api/servers/{id}/report", s.serverReport)
 	mux.HandleFunc("GET /api/audit", s.listAudit)
 	mux.HandleFunc("GET /api/users", s.listUsers)

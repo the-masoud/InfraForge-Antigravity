@@ -25,6 +25,7 @@ import (
 	"github.com/infraforge/infraforge/internal/discoveryapp"
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
+	"github.com/infraforge/infraforge/internal/incidents"
 	"github.com/infraforge/infraforge/internal/jobs"
 	"github.com/infraforge/infraforge/internal/knowledge"
 	"github.com/infraforge/infraforge/internal/logsafe"
@@ -468,6 +469,10 @@ func runHTTP(args []string) error {
 	} else if count > 0 {
 		logger.Info("recovered in-flight action executions on startup", "count", count)
 	}
+
+	autonomyEngine := actions.NewAutonomyEngine(actions.DefaultCatalog(), repository)
+	incidentEngine := incidents.NewIncidentEngine(repository, autonomyEngine, actionEngine)
+	_ = incidentEngine // Autonomy & Incident Engines initialized for continuous signal evaluation
 
 	web := webui.NewSecure(repository, sshManager, version, webui.SecurityOptions{
 		AdminToken: adminToken, MCPToken: mcpToken, AllowedNetworks: allowedNetworks,

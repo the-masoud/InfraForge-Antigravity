@@ -53,8 +53,29 @@ func (observabilityRepository) SaveActionApproval(context.Context, domain.Author
 func (observabilityRepository) UpdateActionRequestStatus(context.Context, string, string) error {
 	return nil
 }
+func (observabilityRepository) RejectActionRequest(context.Context, string, string, string) error {
+	return nil
+}
 func (observabilityRepository) SetServerAutonomousRemediation(context.Context, int64, bool) error {
 	return nil
+}
+func (observabilityRepository) ListIncidents(context.Context, int64, int) ([]domain.Incident, error) {
+	return nil, nil
+}
+func (observabilityRepository) GetIncident(context.Context, string) (domain.Incident, error) {
+	return domain.Incident{}, nil
+}
+func (observabilityRepository) GetIncidentTimeline(context.Context, string) ([]domain.TimelineEvent, error) {
+	return nil, nil
+}
+func (observabilityRepository) GetServerAutonomyMode(context.Context, int64) (domain.AutonomyMode, error) {
+	return domain.AutonomyOff, nil
+}
+func (observabilityRepository) SetServerAutonomyMode(context.Context, int64, domain.AutonomyMode) error {
+	return nil
+}
+func (observabilityRepository) IsServerAutonomousRemediationEnabled(context.Context, int64) (bool, error) {
+	return false, nil
 }
 
 func TestObservabilityHandlersRequirePermissionAndPolicy(t *testing.T) {

@@ -1,0 +1,279 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/infraforge/infraforge/internal/domain"
+)
+
+func (s *Store) CreateIncident(ctx context.Context, inc domain.Incident) error {
+	evidenceJSON, _ := json.Marshal(inc.Evidence)
+	if evidenceJSON == nil {
+		evidenceJSON = []byte("[]")
+	}
+	actionsJSON, _ := json.Marshal(inc.RelatedActionIDs)
+	if actionsJSON == nil {
+		actionsJSON = []byte("[]")
+	}
+
+	query := `
+		INSERT INTO incidents (
+			incident_id, server_id, resource, incident_type, severity, state, opened_at, updated_at, evidence_json, related_action_ids_json, escalation_reason, autonomous_attempt_count
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	now := time.Now().UTC()
+	if inc.OpenedAt.IsZero() {
+		inc.OpenedAt = now
+	}
+	if inc.UpdatedAt.IsZero() {
+		inc.UpdatedAt = now
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
+		inc.IncidentID, inc.ServerID, inc.Resource, inc.IncidentType, string(inc.Severity), string(inc.State),
+		inc.OpenedAt.Format(time.RFC3339), inc.UpdatedAt.Format(time.RFC3339),
+		string(evidenceJSON), string(actionsJSON), inc.EscalationReason, inc.AutonomousAttemptCount,
+	)
+	if err != nil {
+		return fmt.Errorf("create incident: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetIncident(ctx context.Context, incidentID string) (domain.Incident, error) {
+	query := `
+		SELECT incident_id, server_id, resource, incident_type, severity, state, opened_at, updated_at, closed_at, evidence_json, related_action_ids_json, escalation_reason, autonomous_attempt_count
+		FROM incidents WHERE incident_id = ?
+	`
+	var inc domain.Incident
+	var openedStr, updatedStr string
+	var closedStr, escReason sql.NullString
+	var evidenceJSON, actionsJSON string
+	var sev, st string
+
+	err := s.db.QueryRowContext(ctx, query, incidentID).Scan(
+		&inc.IncidentID, &inc.ServerID, &inc.Resource, &inc.IncidentType, &sev, &st,
+		&openedStr, &updatedStr, &closedStr, &evidenceJSON, &actionsJSON, &escReason, &inc.AutonomousAttemptCount,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Incident{}, domain.ErrIncidentNotFound
+		}
+		return domain.Incident{}, fmt.Errorf("get incident: %w", err)
+	}
+
+	inc.Severity = domain.IncidentSeverity(sev)
+	inc.State = domain.IncidentState(st)
+	inc.OpenedAt, _ = time.Parse(time.RFC3339, openedStr)
+	inc.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
+	if closedStr.Valid && closedStr.String != "" {
+		t, _ := time.Parse(time.RFC3339, closedStr.String)
+		inc.ClosedAt = &t
+	}
+	if escReason.Valid {
+		inc.EscalationReason = escReason.String
+	}
+	_ = json.Unmarshal([]byte(evidenceJSON), &inc.Evidence)
+	_ = json.Unmarshal([]byte(actionsJSON), &inc.RelatedActionIDs)
+
+	return inc, nil
+}
+
+func (s *Store) ListIncidents(ctx context.Context, serverID int64, limit int) ([]domain.Incident, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var query string
+	var args []any
+
+	if serverID > 0 {
+		query = `
+			SELECT incident_id, server_id, resource, incident_type, severity, state, opened_at, updated_at, closed_at, evidence_json, related_action_ids_json, escalation_reason, autonomous_attempt_count
+			FROM incidents WHERE server_id = ? ORDER BY updated_at DESC LIMIT ?
+		`
+		args = append(args, serverID, limit)
+	} else {
+		query = `
+			SELECT incident_id, server_id, resource, incident_type, severity, state, opened_at, updated_at, closed_at, evidence_json, related_action_ids_json, escalation_reason, autonomous_attempt_count
+			FROM incidents ORDER BY updated_at DESC LIMIT ?
+		`
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list incidents: %w", err)
+	}
+	defer rows.Close()
+
+	var result []domain.Incident
+	for rows.Next() {
+		var inc domain.Incident
+		var openedStr, updatedStr string
+		var closedStr, escReason sql.NullString
+		var evidenceJSON, actionsJSON string
+		var sev, st string
+
+		if err := rows.Scan(
+			&inc.IncidentID, &inc.ServerID, &inc.Resource, &inc.IncidentType, &sev, &st,
+			&openedStr, &updatedStr, &closedStr, &evidenceJSON, &actionsJSON, &escReason, &inc.AutonomousAttemptCount,
+		); err != nil {
+			return nil, fmt.Errorf("scan incident row: %w", err)
+		}
+
+		inc.Severity = domain.IncidentSeverity(sev)
+		inc.State = domain.IncidentState(st)
+		inc.OpenedAt, _ = time.Parse(time.RFC3339, openedStr)
+		inc.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
+		if closedStr.Valid && closedStr.String != "" {
+			t, _ := time.Parse(time.RFC3339, closedStr.String)
+			inc.ClosedAt = &t
+		}
+		if escReason.Valid {
+			inc.EscalationReason = escReason.String
+		}
+		_ = json.Unmarshal([]byte(evidenceJSON), &inc.Evidence)
+		_ = json.Unmarshal([]byte(actionsJSON), &inc.RelatedActionIDs)
+
+		result = append(result, inc)
+	}
+	return result, nil
+}
+
+func (s *Store) UpdateIncidentState(ctx context.Context, incidentID string, state domain.IncidentState, escalationReason string) error {
+	now := time.Now().UTC()
+	var query string
+	var args []any
+
+	if state == domain.IncidentResolved || state == domain.IncidentClosed {
+		query = `UPDATE incidents SET state = ?, escalation_reason = ?, closed_at = ?, updated_at = ? WHERE incident_id = ?`
+		args = []any{string(state), escalationReason, now.Format(time.RFC3339), now.Format(time.RFC3339), incidentID}
+	} else {
+		query = `UPDATE incidents SET state = ?, escalation_reason = ?, updated_at = ? WHERE incident_id = ?`
+		args = []any{string(state), escalationReason, now.Format(time.RFC3339), incidentID}
+	}
+
+	_, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("update incident state: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) AddIncidentTimelineEvent(ctx context.Context, event domain.TimelineEvent) error {
+	query := `
+		INSERT INTO incident_timeline (event_id, incident_id, event_type, summary, actor_type, details_json, timestamp)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.DetailsJSON == "" {
+		event.DetailsJSON = "{}"
+	}
+
+	_, err := s.db.ExecContext(ctx, query, event.EventID, event.IncidentID, event.EventType, event.Summary, event.ActorType, event.DetailsJSON, event.Timestamp.Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("add timeline event: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetIncidentTimeline(ctx context.Context, incidentID string) ([]domain.TimelineEvent, error) {
+	query := `
+		SELECT event_id, incident_id, event_type, summary, actor_type, details_json, timestamp
+		FROM incident_timeline WHERE incident_id = ? ORDER BY timestamp ASC
+	`
+	rows, err := s.db.QueryContext(ctx, query, incidentID)
+	if err != nil {
+		return nil, fmt.Errorf("get incident timeline: %w", err)
+	}
+	defer rows.Close()
+
+	var events []domain.TimelineEvent
+	for rows.Next() {
+		var ev domain.TimelineEvent
+		var tsStr string
+		if err := rows.Scan(&ev.EventID, &ev.IncidentID, &ev.EventType, &ev.Summary, &ev.ActorType, &ev.DetailsJSON, &tsStr); err != nil {
+			return nil, fmt.Errorf("scan timeline row: %w", err)
+		}
+		ev.Timestamp, _ = time.Parse(time.RFC3339, tsStr)
+		events = append(events, ev)
+	}
+	return events, nil
+}
+
+func (s *Store) SaveAutonomousDecision(ctx context.Context, dec domain.AutonomousDecision) error {
+	query := `
+		INSERT INTO autonomous_decisions (decision_id, incident_id, server_id, autonomy_mode, decision_code, reason_code, reason_summary, proposed_action_type, would_execute, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	if dec.CreatedAt.IsZero() {
+		dec.CreatedAt = time.Now().UTC()
+	}
+	wouldExecInt := 0
+	if dec.WouldExecute {
+		wouldExecInt = 1
+	}
+
+	_, err := s.db.ExecContext(ctx, query,
+		dec.DecisionID, dec.IncidentID, dec.ServerID, string(dec.AutonomyMode), string(dec.DecisionCode),
+		dec.ReasonCode, dec.ReasonSummary, dec.ProposedActionType, wouldExecInt, dec.CreatedAt.Format(time.RFC3339),
+	)
+	if err != nil {
+		return fmt.Errorf("save autonomous decision: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetServerAutonomyMode(ctx context.Context, serverID int64) (domain.AutonomyMode, error) {
+	query := `SELECT autonomy_mode FROM servers WHERE id = ?`
+	var modeStr string
+	err := s.db.QueryRowContext(ctx, query, serverID).Scan(&modeStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.AutonomyOff, ErrNotFound
+		}
+		return domain.AutonomyOff, fmt.Errorf("get server autonomy mode: %w", err)
+	}
+	return domain.AutonomyMode(modeStr), nil
+}
+
+func (s *Store) SetServerAutonomyMode(ctx context.Context, serverID int64, mode domain.AutonomyMode) error {
+	if !mode.IsValid() {
+		return fmt.Errorf("invalid autonomy mode: %s", mode)
+	}
+	legacyOptIn := 0
+	if mode == domain.AutonomyActive || mode == domain.AutonomyShadow {
+		legacyOptIn = 1
+	}
+
+	query := `UPDATE servers SET autonomy_mode = ?, autonomous_remediation_enabled = ? WHERE id = ?`
+	res, err := s.db.ExecContext(ctx, query, string(mode), legacyOptIn, serverID)
+	if err != nil {
+		return fmt.Errorf("set server autonomy mode: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) RejectActionRequest(ctx context.Context, requestID, actorID, reason string) error {
+	query := `UPDATE action_requests SET status = 'rejected', rejected_by = ?, rejection_reason = ? WHERE request_id = ?`
+	res, err := s.db.ExecContext(ctx, query, actorID, reason, requestID)
+	if err != nil {
+		return fmt.Errorf("reject action request: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrActionNotFound
+	}
+	return nil
+}

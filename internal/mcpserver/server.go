@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/infraforge/infraforge/internal/actions"
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
 	controlpolicy "github.com/infraforge/infraforge/internal/policy"
@@ -1219,4 +1220,57 @@ func (s *service) listActions(ctx context.Context, _ *mcp.CallToolRequest, input
 		Server:  server.Name,
 		Actions: items,
 	}, nil
+}
+
+type catalogListOutput struct {
+	Catalog []actions.CatalogEntry `json:"catalog"`
+}
+
+func (s *service) listCatalog(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, catalogListOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, catalogListOutput{}, errors.New("permission actions.read required")
+	}
+	cat := actions.DefaultCatalog()
+	return nil, catalogListOutput{Catalog: cat.List()}, nil
+}
+
+type actionPreviewInput struct {
+	Server      string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	ActionType  string `json:"action_type" jsonschema:"Action type from Action Catalog (e.g. restart_service)"`
+	ServiceName string `json:"service_name,omitempty" jsonschema:"Target systemd service name"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+type actionPreviewOutput struct {
+	Preview actions.ActionPreview `json:"preview"`
+}
+
+func (s *service) previewAction(ctx context.Context, _ *mcp.CallToolRequest, input actionPreviewInput) (*mcp.CallToolResult, actionPreviewOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, actionPreviewOutput{}, errors.New("permission actions.read required")
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, actionPreviewOutput{}, err
+	}
+
+	req := domain.ActionRequest{
+		Target: domain.ActionTarget{ServerID: server.ID, ResourceType: "service", Resource: input.ServiceName + ".service"},
+		Type:   domain.ActionType(input.ActionType),
+		Parameters: []domain.ActionParameter{
+			{Name: "service_name", Type: domain.ActionParameterString, Value: input.ServiceName},
+		},
+		Reason: input.Reason,
+	}
+
+	previewEngine := actions.NewPreviewEngine(actions.DefaultCatalog(), nil, nil)
+	preview, err := previewEngine.GeneratePreview(ctx, req)
+	if err != nil {
+		return nil, actionPreviewOutput{}, err
+	}
+	preview.ServerID = server.ID
+
+	return nil, actionPreviewOutput{Preview: preview}, nil
 }
