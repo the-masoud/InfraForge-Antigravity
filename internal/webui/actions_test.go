@@ -74,15 +74,15 @@ func TestActionsRequestEndpointValidation(t *testing.T) {
 func TestApproveAndExecuteActionEndpoints(t *testing.T) {
 	server := &Server{store: observabilityRepository{}}
 
-	// 1. Separation of duties: Requester cannot approve own action
-	requesterActor := domain.Actor{Type: "user", ID: 1, Permissions: map[string]bool{"actions.approve": true}, Username: "test"}
+	// 1. Separation of duties: Requester cannot approve own action (including case differences "test" vs "TEST")
+	requesterActor := domain.Actor{Type: "user", ID: 1, Permissions: map[string]bool{"actions.approve": true}, Username: "TEST"}
 	req := httptest.NewRequest(http.MethodPost, "/api/actions/req-1/approve", strings.NewReader(`{"reason":"self approval"}`))
 	req.SetPathValue("id", "req-1")
 	req = req.WithContext(identity.WithActor(context.Background(), requesterActor))
 	rec := httptest.NewRecorder()
 	server.approveAction(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden on self-approval, got %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 403 Forbidden on self-approval with case variation, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// 2. Different approver with actions.approve permission can approve
@@ -94,5 +94,16 @@ func TestApproveAndExecuteActionEndpoints(t *testing.T) {
 	server.approveAction(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on valid approval, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Unapproved request in submitted state cannot be executed directly via execute endpoint
+	executorActor := domain.Actor{Type: "user", ID: 3, Permissions: map[string]bool{"actions.execute": true}, Username: "exec-operator"}
+	req = httptest.NewRequest(http.MethodPost, "/api/actions/req-1/execute", nil)
+	req.SetPathValue("id", "req-1")
+	req = req.WithContext(identity.WithActor(context.Background(), executorActor))
+	rec = httptest.NewRecorder()
+	server.executeAction(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request when attempting to execute unapproved submitted request, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }

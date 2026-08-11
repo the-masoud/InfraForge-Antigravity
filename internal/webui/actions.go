@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/infraforge/infraforge/internal/actions"
@@ -224,7 +225,7 @@ func (s *Server) approveAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforcement of Separation of Duties: Requester cannot approve own action request
-	if requester == actor.Username {
+	if strings.EqualFold(strings.TrimSpace(requester), strings.TrimSpace(actor.Username)) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": actions.ErrSeparationOfDuties.Error()})
 		return
 	}
@@ -285,8 +286,8 @@ func (s *Server) executeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if status != "authorized" && status != "submitted" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "action is not in authorized or submitted state"})
+	if status != "authorized" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "action is not in authorized state; human approval is required before execution"})
 		return
 	}
 

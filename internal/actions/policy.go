@@ -177,7 +177,7 @@ func (a *DefaultAuthorizer) Authorize(ctx context.Context, req domain.ActionRequ
 func (a *DefaultAuthorizer) AuthorizeDecision(ctx context.Context, req domain.ActionRequest, policy domain.ActionPolicy, requesterID, approverID, reason string, mode domain.ActionPolicyMode) (domain.AuthorizationDecision, error) {
 	// Separation of duties check for human approval mode
 	if mode == domain.ActionPolicyHumanApproval {
-		if requesterID != "" && approverID != "" && requesterID == approverID {
+		if requesterID != "" && approverID != "" && strings.EqualFold(strings.TrimSpace(requesterID), strings.TrimSpace(approverID)) {
 			return domain.AuthorizationDecision{}, ErrSeparationOfDuties
 		}
 	}

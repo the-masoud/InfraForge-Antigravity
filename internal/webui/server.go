@@ -87,6 +87,7 @@ type SecurityOptions struct {
 	ExternalURL     string
 	Discovery       *discoveryapp.Service
 	Reasoning       *reasoningapp.Service
+	ActionEngine    *actions.ActionEngine
 }
 
 func New(
@@ -120,6 +121,7 @@ func NewSecure(
 		externalURL:  strings.TrimRight(security.ExternalURL, "/"),
 		discovery:    security.Discovery,
 		reasoning:    security.Reasoning,
+		actionEngine: security.ActionEngine,
 	}
 	if len(readiness) > 0 {
 		server.readiness = readiness[0]

@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/infraforge/infraforge/internal/actions"
 	"github.com/infraforge/infraforge/internal/config"
 	"github.com/infraforge/infraforge/internal/discovery/linux/sshtransport"
 	"github.com/infraforge/infraforge/internal/discovery/linuxrun"
@@ -455,10 +456,24 @@ func runHTTP(args []string) error {
 	})
 
 	adminToken, mcpToken := accessTokens(cfg)
+	validator := actions.NewPolicyValidator(repository)
+	authorizer := actions.NewAuthorizer()
+	checker := actions.NewPreconditionChecker(repository)
+	executor := actions.NewExecutor(checker, sshManager, repository, repository, &actions.DummyEncryptor{})
+	verifier := actions.NewVerifier(sshManager, repository)
+	rollback := actions.NewRollbackExecutor(sshManager, repository)
+	actionEngine := actions.NewActionEngine(validator, authorizer, executor, verifier, rollback, repository, 4)
+	if count, err := actionEngine.RecoverCrashedExecutions(ctx); err != nil {
+		logger.Error("action engine startup crash recovery failed", "error", err)
+	} else if count > 0 {
+		logger.Info("recovered in-flight action executions on startup", "count", count)
+	}
+
 	web := webui.NewSecure(repository, sshManager, version, webui.SecurityOptions{
 		AdminToken: adminToken, MCPToken: mcpToken, AllowedNetworks: allowedNetworks,
 		Identity: identityService, SecureCookie: cfg.Mode == config.ModeProduction || cfg.TLSCertFile != "",
 		Policy: policyService, ExternalURL: cfg.ExternalURL, Discovery: discoveryService, Reasoning: reasoningService,
+		ActionEngine: actionEngine,
 	}, logger, readiness.get)
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
