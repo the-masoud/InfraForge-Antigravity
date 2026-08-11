@@ -31,8 +31,8 @@ func TestReasoningHandlersEnforcePermissionAndServerScope(t *testing.T) {
 
 type reasoningWebRepository struct {
 	observabilityRepository
-	next int64
 	runs map[int64]domain.ReasoningRun
+	next int64
 }
 
 func (r *reasoningWebRepository) CreateReasoningRun(_ context.Context, value domain.ReasoningRun) (domain.ReasoningRun, error) {

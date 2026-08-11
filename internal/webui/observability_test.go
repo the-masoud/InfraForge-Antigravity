@@ -38,6 +38,18 @@ func (observabilityRepository) AddAudit(context.Context, *int64, string, string,
 func (observabilityRepository) ListAudit(context.Context, int) ([]domain.AuditEvent, error) {
 	return nil, nil
 }
+func (observabilityRepository) CreateActionRequest(context.Context, domain.ActionRequest, string, string) error {
+	return nil
+}
+func (observabilityRepository) GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error) {
+	return domain.ActionRequest{}, "", "", nil
+}
+func (observabilityRepository) ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error) {
+	return nil, nil
+}
+func (observabilityRepository) SetServerAutonomousRemediation(context.Context, int64, bool) error {
+	return nil
+}
 
 func TestObservabilityHandlersRequirePermissionAndPolicy(t *testing.T) {
 	server := &Server{store: observabilityRepository{}}

@@ -30,6 +30,30 @@ func (fakeRepository) ListServers(context.Context) ([]domain.Server, error) {
 	return []domain.Server{{ID: 1, Name: "test", Enabled: true}}, nil
 }
 
+func (fakeRepository) GetServer(context.Context, int64) (domain.Server, error) {
+	return domain.Server{ID: 1, Name: "test", Enabled: true}, nil
+}
+
+func (fakeRepository) GetServerByName(context.Context, string) (domain.ServerSecret, error) {
+	return domain.ServerSecret{Server: domain.Server{ID: 1, Name: "test", Enabled: true}}, nil
+}
+
+func (fakeRepository) SaveCheck(context.Context, int64, domain.CheckResult) error { return nil }
+
+func (fakeRepository) AddAudit(context.Context, *int64, string, string, string) {}
+
+func (fakeRepository) CreateActionRequest(context.Context, domain.ActionRequest, string, string) error {
+	return nil
+}
+
+func (fakeRepository) GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error) {
+	return domain.ActionRequest{}, "", "", nil
+}
+
+func (fakeRepository) ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error) {
+	return nil, nil
+}
+
 func TestReasoningToolRepeatsPermissionCheck(t *testing.T) {
 	svc := &service{store: fakeRepository{}, reasoning: &reasoningapp.Service{}}
 	ctx := identity.WithActor(context.Background(), domain.Actor{Type: "token", ID: 1, Permissions: map[string]bool{"servers.read": true}})
@@ -49,14 +73,6 @@ func TestPhase6MCPReadRepeatsPermissionAndServerScope(t *testing.T) {
 		t.Fatal("unauthorized MCP read reached store")
 	}
 }
-func (fakeRepository) GetServer(context.Context, int64) (domain.Server, error) {
-	return domain.Server{ID: 1, Name: "test", Enabled: true}, nil
-}
-func (fakeRepository) GetServerByName(context.Context, string) (domain.ServerSecret, error) {
-	return domain.ServerSecret{Server: domain.Server{ID: 1, Name: "test", Enabled: true}}, nil
-}
-func (fakeRepository) SaveCheck(context.Context, int64, domain.CheckResult) error { return nil }
-func (fakeRepository) AddAudit(context.Context, *int64, string, string, string)   {}
 
 func TestDisabledServerCannotReachRemoteMCPAuthorization(t *testing.T) {
 	service := &service{}
@@ -92,8 +108,8 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 20 {
-		t.Fatalf("got %d tools, want 20", len(result.Tools))
+	if len(result.Tools) != 23 {
+		t.Fatalf("got %d tools, want 23", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range result.Tools {
@@ -106,6 +122,7 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 		"job_status", "job_cancel", "approvals_list", "approval_status",
 		"server_reason",
 		"server_log_evidence", "server_relationships", "discovery_schedule_get",
+		"action_request_propose", "action_status_get", "action_list",
 	} {
 		if tools[name] == nil {
 			t.Errorf("missing tool %q", name)

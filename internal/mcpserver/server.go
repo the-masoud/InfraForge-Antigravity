@@ -27,6 +27,9 @@ type repository interface {
 	GetServerByName(context.Context, string) (domain.ServerSecret, error)
 	SaveCheck(context.Context, int64, domain.CheckResult) error
 	AddAudit(context.Context, *int64, string, string, string)
+	CreateActionRequest(context.Context, domain.ActionRequest, string, string) error
+	GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error)
+	ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error)
 }
 
 type service struct {
@@ -301,6 +304,9 @@ func newServer(
 	mcp.AddTool(server, &mcp.Tool{Name: "server_log_evidence", Title: "Read persistent operational evidence", Description: "Read bounded, sanitized, normalized persistent log evidence for one authorized server.", Annotations: &readOnly}, svc.logEvidence)
 	mcp.AddTool(server, &mcp.Tool{Name: "server_relationships", Title: "Read infrastructure relationships", Description: "Read bounded observed and inferred relationships while preserving class and provenance.", Annotations: &readOnly}, svc.relationships)
 	mcp.AddTool(server, &mcp.Tool{Name: "discovery_schedule_get", Title: "Read recurring discovery status", Description: "Read the opt-in recurring discovery schedule and last outcome for one server.", Annotations: &readOnly}, svc.discoverySchedule)
+	mcp.AddTool(server, &mcp.Tool{Name: "action_request_propose", Title: "Propose controlled action request", Description: "Propose a typed infrastructure action request (e.g. restart_service). This creates an untrusted proposal requiring policy and human approval.", Annotations: &mutating}, svc.proposeActionRequest)
+	mcp.AddTool(server, &mcp.Tool{Name: "action_status_get", Title: "Get controlled action status", Description: "Get status, verification, and audit details for a proposed action request.", Annotations: &readOnly}, svc.getActionStatus)
+	mcp.AddTool(server, &mcp.Tool{Name: "action_list", Title: "List controlled actions", Description: "List controlled action proposals and execution status for a server.", Annotations: &readOnly}, svc.listActions)
 	svc.addResourcesAndPrompts(server)
 	if visibleActor != nil {
 		var remove []string
@@ -1096,4 +1102,121 @@ func safeSummary(errorText, fallback string) string {
 
 func boolPtr(value bool) *bool {
 	return &value
+}
+
+type actionProposeInput struct {
+	Server      string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	ActionType  string `json:"action_type" jsonschema:"Action type, e.g. restart_service"`
+	ServiceName string `json:"service_name" jsonschema:"Name of systemd service to restart"`
+	Reason      string `json:"reason" jsonschema:"Operational justification"`
+}
+
+type actionProposeOutput struct {
+	RequestID string `json:"request_id"`
+	Status    string `json:"status"`
+	Message   string `json:"message"`
+}
+
+type actionStatusInput struct {
+	RequestID string `json:"request_id" jsonschema:"Action request ID"`
+}
+
+type actionStatusOutput struct {
+	Request   domain.ActionRequest `json:"request"`
+	Requester string               `json:"requester"`
+	Status    string               `json:"status"`
+}
+
+type actionListInput struct {
+	Server string `json:"server" jsonschema:"Server name as shown by servers_list"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum items to return; defaults to 20"`
+}
+
+type actionListOutput struct {
+	Server  string                 `json:"server"`
+	Actions []domain.ActionRequest `json:"actions"`
+}
+
+func (s *service) proposeActionRequest(ctx context.Context, _ *mcp.CallToolRequest, input actionProposeInput) (*mcp.CallToolResult, actionProposeOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.request") {
+		return nil, actionProposeOutput{}, errors.New("permission actions.request required")
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, actionProposeOutput{}, err
+	}
+	if input.ActionType != string(domain.ActionRestartService) {
+		return nil, actionProposeOutput{}, errors.New("only restart_service is supported initially")
+	}
+	if input.ServiceName == "" {
+		return nil, actionProposeOutput{}, errors.New("service_name is required")
+	}
+	if input.Reason == "" {
+		input.Reason = "proposed via MCP tool"
+	}
+	req := domain.ActionRequest{
+		RequestID: "req-mcp-" + strconv.FormatInt(server.ID, 10) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		Target:    domain.ActionTarget{ServerID: server.ID, ResourceType: "service", Resource: input.ServiceName + ".service"},
+		Type:      domain.ActionRestartService,
+		Parameters: []domain.ActionParameter{
+			{Name: "service_name", Type: domain.ActionParameterString, Value: input.ServiceName},
+		},
+		Reason:         input.Reason,
+		Evidence:       []domain.EvidenceReference{{Kind: "mcp_proposal", Reference: actor.Username}},
+		Confidence:     1.0,
+		Risk:           domain.ActionRiskModerate,
+		Scope:          domain.ActionScope{ServerIDs: []int64{server.ID}, Resources: []string{input.ServiceName + ".service"}},
+		ExpectedResult: "active",
+		RequestedAt:    time.Now().UTC(),
+	}
+	if err := s.store.CreateActionRequest(ctx, req, actor.Username, "submitted"); err != nil {
+		return nil, actionProposeOutput{}, fmt.Errorf("create action request failed: %w", err)
+	}
+	return nil, actionProposeOutput{
+		RequestID: req.RequestID,
+		Status:    "submitted",
+		Message:   fmt.Sprintf("Action request proposed: request_id=%s, status=submitted. Requester=%s. Requires human approval.", req.RequestID, actor.Username),
+	}, nil
+}
+
+func (s *service) getActionStatus(ctx context.Context, _ *mcp.CallToolRequest, input actionStatusInput) (*mcp.CallToolResult, actionStatusOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, actionStatusOutput{}, errors.New("permission actions.read required")
+	}
+	if input.RequestID == "" {
+		return nil, actionStatusOutput{}, errors.New("request_id is required")
+	}
+	req, requester, status, err := s.store.GetActionRequest(ctx, input.RequestID)
+	if err != nil {
+		return nil, actionStatusOutput{}, err
+	}
+	return nil, actionStatusOutput{
+		Request:   req,
+		Requester: requester,
+		Status:    status,
+	}, nil
+}
+
+func (s *service) listActions(ctx context.Context, _ *mcp.CallToolRequest, input actionListInput) (*mcp.CallToolResult, actionListOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, actionListOutput{}, errors.New("permission actions.read required")
+	}
+	server, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, actionListOutput{}, err
+	}
+	if input.Limit <= 0 || input.Limit > 100 {
+		input.Limit = 20
+	}
+	items, err := s.store.ListActionRequests(ctx, server.ID, input.Limit)
+	if err != nil {
+		return nil, actionListOutput{}, err
+	}
+	return nil, actionListOutput{
+		Server:  server.Name,
+		Actions: items,
+	}, nil
 }

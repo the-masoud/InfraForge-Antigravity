@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/infraforge/infraforge/internal/actions"
 	"github.com/infraforge/infraforge/internal/discoveryapp"
 	"github.com/infraforge/infraforge/internal/domain"
 	"github.com/infraforge/infraforge/internal/identity"
@@ -45,6 +46,10 @@ type repository interface {
 	SaveCheck(context.Context, int64, domain.CheckResult) error
 	AddAudit(context.Context, *int64, string, string, string)
 	ListAudit(context.Context, int) ([]domain.AuditEvent, error)
+	CreateActionRequest(context.Context, domain.ActionRequest, string, string) error
+	GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error)
+	ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error)
+	SetServerAutonomousRemediation(context.Context, int64, bool) error
 }
 
 type Server struct {
@@ -63,6 +68,11 @@ type Server struct {
 	externalURL  string
 	discovery    *discoveryapp.Service
 	reasoning    *reasoningapp.Service
+	actionEngine *actions.ActionEngine
+}
+
+func (s *Server) SetActionEngine(engine *actions.ActionEngine) {
+	s.actionEngine = engine
 }
 
 type SecurityOptions struct {
@@ -159,6 +169,10 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/servers/{id}/relationships", s.serverRelationships)
 	mux.HandleFunc("GET /api/servers/{id}/discovery-schedule", s.getDiscoverySchedule)
 	mux.HandleFunc("PUT /api/servers/{id}/discovery-schedule", s.updateDiscoverySchedule)
+	mux.HandleFunc("POST /api/servers/{id}/actions/request", s.requestServerAction)
+	mux.HandleFunc("GET /api/servers/{id}/actions", s.listServerActions)
+	mux.HandleFunc("GET /api/actions/{id}", s.getAction)
+	mux.HandleFunc("POST /api/servers/{id}/autonomy", s.setServerAutonomy)
 	mux.HandleFunc("GET /api/servers/{id}/report", s.serverReport)
 	mux.HandleFunc("GET /api/audit", s.listAudit)
 	mux.HandleFunc("GET /api/users", s.listUsers)

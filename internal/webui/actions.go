@@ -1,0 +1,195 @@
+package webui
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/infraforge/infraforge/internal/actions"
+	"github.com/infraforge/infraforge/internal/domain"
+	"github.com/infraforge/infraforge/internal/identity"
+	"github.com/infraforge/infraforge/internal/store"
+)
+
+// requestServerAction handles POST /api/servers/{id}/actions/request
+func (s *Server) requestServerAction(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.request") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.request required"})
+		return
+	}
+
+	serverIDStr := r.PathValue("id")
+	serverID, err := strconv.ParseInt(serverIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid server id"})
+		return
+	}
+
+	var payload struct {
+		ActionType  string                     `json:"action_type"`
+		ServiceName string                     `json:"service_name"`
+		Reason      string                     `json:"reason"`
+		Evidence    []domain.EvidenceReference `json:"evidence"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON payload"})
+		return
+	}
+
+	if payload.ActionType != string(domain.ActionRestartService) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "only restart_service is supported initially"})
+		return
+	}
+
+	if err := actions.ValidateServiceName(payload.ServiceName); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
+	if payload.Reason == "" {
+		payload.Reason = "requested via API"
+	}
+	if len(payload.Evidence) == 0 {
+		payload.Evidence = []domain.EvidenceReference{{Kind: "api_request", Reference: actor.Username}}
+	}
+
+	req := domain.ActionRequest{
+		RequestID: "req-" + strconv.FormatInt(serverID, 10) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10),
+		Target:    domain.ActionTarget{ServerID: serverID, ResourceType: "service", Resource: payload.ServiceName + ".service"},
+		Type:      domain.ActionRestartService,
+		Parameters: []domain.ActionParameter{
+			{Name: "service_name", Type: domain.ActionParameterString, Value: payload.ServiceName},
+		},
+		Reason:         payload.Reason,
+		Evidence:       payload.Evidence,
+		Confidence:     1.0,
+		Risk:           domain.ActionRiskModerate,
+		Scope:          domain.ActionScope{ServerIDs: []int64{serverID}, Resources: []string{payload.ServiceName + ".service"}},
+		ExpectedResult: "active",
+		RequestedAt:    time.Now().UTC(),
+	}
+
+	if s.actionEngine != nil {
+		execRes, verifRes, err := s.actionEngine.SubmitAndExecute(ctx, req, actor.Username, "", "")
+		if err != nil {
+			if errors.Is(err, actions.ErrSeparationOfDuties) || errors.Is(err, actions.ErrPolicyDenied) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "execution": execRes, "verification": verifRes})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "request": req, "execution": execRes, "verification": verifRes})
+		return
+	}
+
+	// Fallback save in store
+	if err := s.store.CreateActionRequest(ctx, req, actor.Username, "submitted"); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "request_id": req.RequestID, "status": "submitted"})
+}
+
+// listServerActions handles GET /api/servers/{id}/actions
+func (s *Server) listServerActions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.read") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.read required"})
+		return
+	}
+
+	serverIDStr := r.PathValue("id")
+	serverID, err := strconv.ParseInt(serverIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid server id"})
+		return
+	}
+
+	items, err := s.store.ListActionRequests(ctx, serverID, 50)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"actions": items})
+}
+
+// getAction handles GET /api/actions/{id}
+func (s *Server) getAction(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.read") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.read required"})
+		return
+	}
+
+	requestID := r.PathValue("id")
+	req, requester, status, err := s.store.GetActionRequest(ctx, requestID)
+	if err != nil {
+		if errors.Is(err, store.ErrActionNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "action request not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"request":   req,
+		"requester": requester,
+		"status":    status,
+	})
+}
+
+// setServerAutonomy handles POST /api/servers/{id}/autonomy
+func (s *Server) setServerAutonomy(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	serverIDStr := r.PathValue("id")
+	serverID, err := strconv.ParseInt(serverIDStr, 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid server id"})
+		return
+	}
+
+	var payload struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON payload"})
+		return
+	}
+
+	if err := s.store.SetServerAutonomousRemediation(ctx, serverID, payload.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "server_id": serverID, "autonomous_remediation_enabled": payload.Enabled})
+}
