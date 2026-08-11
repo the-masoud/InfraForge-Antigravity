@@ -201,7 +201,7 @@ func TestPhase6MigrationUpgradesPhase5AndPreservesReasoning(t *testing.T) {
 	}
 	defer repo.Close()
 	var version, count int
-	if err = repo.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
+	if err = repo.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 13 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	if err = repo.db.QueryRow(`SELECT count(*) FROM reasoning_runs WHERE objective='preserved'`).Scan(&count); err != nil || count != 1 {

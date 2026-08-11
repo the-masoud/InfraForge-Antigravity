@@ -106,7 +106,7 @@ func TestMetricsMigrationAndInsert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.CurrentVersion != 12 || status.LatestVersion != 12 {
+	if status.CurrentVersion != 13 || status.LatestVersion != 13 {
 		t.Fatalf("migration status = %+v", status)
 	}
 }

@@ -93,7 +93,7 @@ func TestReasoningMigrationUpgradesVersion10(t *testing.T) {
 	defer repository.Close()
 	var version int
 	var count int
-	if err := repository.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 12 {
+	if err := repository.db.QueryRow(`SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 13 {
 		t.Fatalf("version=%d err=%v", version, err)
 	}
 	if err := repository.db.QueryRow(`SELECT count(*) FROM servers WHERE name='preserved'`).Scan(&count); err != nil || count != 1 {
