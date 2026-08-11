@@ -54,6 +54,22 @@ func (fakeRepository) ListActionRequests(context.Context, int64, int) ([]domain.
 	return nil, nil
 }
 
+func (fakeRepository) ListIncidents(context.Context, int64, int) ([]domain.Incident, error) {
+	return nil, nil
+}
+
+func (fakeRepository) GetIncident(context.Context, string) (domain.Incident, error) {
+	return domain.Incident{}, nil
+}
+
+func (fakeRepository) GetIncidentTimeline(context.Context, string) ([]domain.TimelineEvent, error) {
+	return nil, nil
+}
+
+func (fakeRepository) GetServerAutonomyMode(context.Context, int64) (domain.AutonomyMode, error) {
+	return domain.AutonomyOff, nil
+}
+
 func TestReasoningToolRepeatsPermissionCheck(t *testing.T) {
 	svc := &service{store: fakeRepository{}, reasoning: &reasoningapp.Service{}}
 	ctx := identity.WithActor(context.Background(), domain.Actor{Type: "token", ID: 1, Permissions: map[string]bool{"servers.read": true}})
@@ -108,8 +124,8 @@ func TestToolCatalogAndAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Tools) != 23 {
-		t.Fatalf("got %d tools, want 23", len(result.Tools))
+	if len(result.Tools) != 29 {
+		t.Fatalf("got %d tools, want 29", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool)
 	for _, tool := range result.Tools {
@@ -177,5 +193,49 @@ func TestViewerToolVisibilityAndServerSideDenial(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatal("viewer called a hidden mutating tool")
+	}
+}
+
+func TestMCPPhase8And9SafeToolsRegistration(t *testing.T) {
+	ctx := context.Background()
+	admin := domain.Actor{
+		Type: "user", ID: 1,
+		Permissions: map[string]bool{
+			"servers.read": true, "operations.read": true, "actions.read": true,
+		},
+	}
+	server := NewForActor(fakeRepository{}, sshx.New(nil), "test", slog.Default(), nil, admin)
+	client := mcp.NewClient(&mcp.Implementation{Name: "admin", Version: "1"}, nil)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	list, err := clientSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toolMap := make(map[string]bool)
+	for _, tool := range list.Tools {
+		toolMap[tool.Name] = true
+	}
+
+	expectedTools := []string{
+		"action_catalog_list", "action_preview", "incident_list",
+		"incident_get", "incident_timeline_get", "autonomy_status_get",
+	}
+
+	for _, toolName := range expectedTools {
+		if !toolMap[toolName] {
+			t.Fatalf("expected MCP tool %s to be registered", toolName)
+		}
 	}
 }

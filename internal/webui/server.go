@@ -63,6 +63,9 @@ type repository interface {
 	ListMaintenanceWindows(context.Context, int64) ([]domain.MaintenanceWindow, error)
 	CreateMaintenanceWindow(context.Context, domain.MaintenanceWindow) error
 	DeleteMaintenanceWindow(context.Context, string) error
+	ListTriggerRules(context.Context) ([]domain.TriggerRule, error)
+	CreateTriggerRule(context.Context, domain.TriggerRule) error
+	DeleteTriggerRule(context.Context, string) error
 }
 
 type Server struct {
@@ -202,6 +205,9 @@ func (s *Server) Handler(mcpHandler http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/maintenance-windows", s.listMaintenanceWindows)
 	mux.HandleFunc("POST /api/maintenance-windows", s.createMaintenanceWindow)
 	mux.HandleFunc("DELETE /api/maintenance-windows/{id}", s.deleteMaintenanceWindow)
+	mux.HandleFunc("GET /api/trigger-rules", s.listTriggerRules)
+	mux.HandleFunc("POST /api/trigger-rules", s.createTriggerRule)
+	mux.HandleFunc("DELETE /api/trigger-rules/{id}", s.deleteTriggerRule)
 
 	mux.HandleFunc("GET /actions", s.serveIndex)
 	mux.HandleFunc("GET /incidents", s.serveIndex)

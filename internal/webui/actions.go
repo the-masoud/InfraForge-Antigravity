@@ -642,3 +642,78 @@ func (s *Server) deleteMaintenanceWindow(w http.ResponseWriter, r *http.Request)
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "window_id": windowID})
 }
+
+// listTriggerRules handles GET /api/trigger-rules
+func (s *Server) listTriggerRules(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.read") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "permission actions.read required"})
+		return
+	}
+
+	rules, err := s.store.ListTriggerRules(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"trigger_rules": rules})
+}
+
+// createTriggerRule handles POST /api/trigger-rules
+func (s *Server) createTriggerRule(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	var rule domain.TriggerRule
+	if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON payload"})
+		return
+	}
+
+	if rule.RuleID == "" {
+		rule.RuleID = fmt.Sprintf("trig-%d", time.Now().UTC().UnixNano())
+	}
+	rule.Enabled = true
+
+	if err := s.store.CreateTriggerRule(ctx, rule); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "trigger_rule": rule})
+}
+
+// deleteTriggerRule handles DELETE /api/trigger-rules/{id}
+func (s *Server) deleteTriggerRule(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	actor, ok := identity.ActorFromContext(ctx)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
+	if !actor.Can("actions.approve") && !actor.Can("users.manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "administrator or actions.approve permission required"})
+		return
+	}
+
+	ruleID := r.PathValue("id")
+	if err := s.store.DeleteTriggerRule(ctx, ruleID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule_id": ruleID})
+}

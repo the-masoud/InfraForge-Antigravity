@@ -420,3 +420,74 @@ func (s *Store) IsMaintenanceWindowActive(ctx context.Context, serverID int64) (
 	}
 	return false, nil
 }
+
+func (s *Store) ListTriggerRules(ctx context.Context) ([]domain.TriggerRule, error) {
+	query := `SELECT rule_id, name, incident_type, proposed_action_type, enabled, created_at FROM trigger_rules ORDER BY name ASC`
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list trigger rules: %w", err)
+	}
+	defer rows.Close()
+
+	var rules []domain.TriggerRule
+	for rows.Next() {
+		var r domain.TriggerRule
+		var enabledInt int
+		var createdStr string
+		if err := rows.Scan(&r.RuleID, &r.Name, &r.IncidentType, &r.ProposedActionType, &enabledInt, &createdStr); err != nil {
+			return nil, fmt.Errorf("scan trigger rule row: %w", err)
+		}
+		r.Enabled = enabledInt == 1
+		r.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
+		rules = append(rules, r)
+	}
+	return rules, nil
+}
+
+func (s *Store) CreateTriggerRule(ctx context.Context, rule domain.TriggerRule) error {
+	query := `INSERT INTO trigger_rules (rule_id, name, incident_type, proposed_action_type, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)`
+	now := time.Now().UTC()
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = now
+	}
+	enabledInt := 0
+	if rule.Enabled {
+		enabledInt = 1
+	}
+
+	_, err := s.db.ExecContext(ctx, query, rule.RuleID, rule.Name, rule.IncidentType, rule.ProposedActionType, enabledInt, rule.CreatedAt.Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("create trigger rule: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) UpdateTriggerRule(ctx context.Context, rule domain.TriggerRule) error {
+	query := `UPDATE trigger_rules SET name = ?, incident_type = ?, proposed_action_type = ?, enabled = ? WHERE rule_id = ?`
+	enabledInt := 0
+	if rule.Enabled {
+		enabledInt = 1
+	}
+	res, err := s.db.ExecContext(ctx, query, rule.Name, rule.IncidentType, rule.ProposedActionType, enabledInt, rule.RuleID)
+	if err != nil {
+		return fmt.Errorf("update trigger rule: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteTriggerRule(ctx context.Context, ruleID string) error {
+	query := `DELETE FROM trigger_rules WHERE rule_id = ?`
+	res, err := s.db.ExecContext(ctx, query, ruleID)
+	if err != nil {
+		return fmt.Errorf("delete trigger rule: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

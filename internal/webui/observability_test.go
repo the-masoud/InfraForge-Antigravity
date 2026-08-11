@@ -89,6 +89,15 @@ func (observabilityRepository) CreateMaintenanceWindow(context.Context, domain.M
 func (observabilityRepository) DeleteMaintenanceWindow(context.Context, string) error {
 	return nil
 }
+func (observabilityRepository) ListTriggerRules(context.Context) ([]domain.TriggerRule, error) {
+	return nil, nil
+}
+func (observabilityRepository) CreateTriggerRule(context.Context, domain.TriggerRule) error {
+	return nil
+}
+func (observabilityRepository) DeleteTriggerRule(context.Context, string) error {
+	return nil
+}
 
 func TestObservabilityHandlersRequirePermissionAndPolicy(t *testing.T) {
 	server := &Server{store: observabilityRepository{}}

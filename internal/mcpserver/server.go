@@ -31,6 +31,10 @@ type repository interface {
 	CreateActionRequest(context.Context, domain.ActionRequest, string, string) error
 	GetActionRequest(context.Context, string) (domain.ActionRequest, string, string, error)
 	ListActionRequests(context.Context, int64, int) ([]domain.ActionRequest, error)
+	ListIncidents(context.Context, int64, int) ([]domain.Incident, error)
+	GetIncident(context.Context, string) (domain.Incident, error)
+	GetIncidentTimeline(context.Context, string) ([]domain.TimelineEvent, error)
+	GetServerAutonomyMode(context.Context, int64) (domain.AutonomyMode, error)
 }
 
 type service struct {
@@ -308,6 +312,12 @@ func newServer(
 	mcp.AddTool(server, &mcp.Tool{Name: "action_request_propose", Title: "Propose controlled action request", Description: "Propose a typed infrastructure action request (e.g. restart_service). This creates an untrusted proposal requiring policy and human approval.", Annotations: &mutating}, svc.proposeActionRequest)
 	mcp.AddTool(server, &mcp.Tool{Name: "action_status_get", Title: "Get controlled action status", Description: "Get status, verification, and audit details for a proposed action request.", Annotations: &readOnly}, svc.getActionStatus)
 	mcp.AddTool(server, &mcp.Tool{Name: "action_list", Title: "List controlled actions", Description: "List controlled action proposals and execution status for a server.", Annotations: &readOnly}, svc.listActions)
+	mcp.AddTool(server, &mcp.Tool{Name: "action_catalog_list", Title: "List action catalog", Description: "List trusted server-side action catalog entries, risk levels, and autonomy eligibility.", Annotations: &readOnly}, svc.listCatalog)
+	mcp.AddTool(server, &mcp.Tool{Name: "action_preview", Title: "Preview action execution", Description: "Generate server-side mutation-free preview of an action request.", Annotations: &readOnly}, svc.previewAction)
+	mcp.AddTool(server, &mcp.Tool{Name: "incident_list", Title: "List incidents", Description: "List incidents and operational status.", Annotations: &readOnly}, svc.listIncidents)
+	mcp.AddTool(server, &mcp.Tool{Name: "incident_get", Title: "Get incident details", Description: "Get details for one incident.", Annotations: &readOnly}, svc.getIncident)
+	mcp.AddTool(server, &mcp.Tool{Name: "incident_timeline_get", Title: "Get incident timeline", Description: "Get append-only timeline events for an incident.", Annotations: &readOnly}, svc.getIncidentTimeline)
+	mcp.AddTool(server, &mcp.Tool{Name: "autonomy_status_get", Title: "Get server autonomy status", Description: "Get autonomy mode (OFF, SHADOW, ACTIVE) and circuit-breaker status for a server.", Annotations: &readOnly}, svc.getAutonomyStatus)
 	svc.addResourcesAndPrompts(server)
 	if visibleActor != nil {
 		var remove []string
@@ -1273,4 +1283,108 @@ func (s *service) previewAction(ctx context.Context, _ *mcp.CallToolRequest, inp
 	preview.ServerID = server.ID
 
 	return nil, actionPreviewOutput{Preview: preview}, nil
+}
+
+type incidentListInput struct {
+	Server string `json:"server,omitempty" jsonschema:"Optional server name filter"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum entries to return"`
+}
+
+type incidentListOutput struct {
+	Incidents []domain.Incident `json:"incidents"`
+}
+
+func (s *service) listIncidents(ctx context.Context, _ *mcp.CallToolRequest, input incidentListInput) (*mcp.CallToolResult, incidentListOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, incidentListOutput{}, errors.New("permission actions.read required")
+	}
+
+	var serverID int64
+	if input.Server != "" {
+		srv, err := s.resolveServer(ctx, input.Server)
+		if err != nil {
+			return nil, incidentListOutput{}, err
+		}
+		serverID = srv.ID
+	}
+	limit := input.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+
+	list, err := s.store.ListIncidents(ctx, serverID, limit)
+	if err != nil {
+		return nil, incidentListOutput{}, err
+	}
+	return nil, incidentListOutput{Incidents: list}, nil
+}
+
+type incidentGetInput struct {
+	IncidentID string `json:"incident_id" jsonschema:"Incident identifier"`
+}
+
+type incidentGetOutput struct {
+	Incident domain.Incident `json:"incident"`
+}
+
+func (s *service) getIncident(ctx context.Context, _ *mcp.CallToolRequest, input incidentGetInput) (*mcp.CallToolResult, incidentGetOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, incidentGetOutput{}, errors.New("permission actions.read required")
+	}
+
+	inc, err := s.store.GetIncident(ctx, input.IncidentID)
+	if err != nil {
+		return nil, incidentGetOutput{}, err
+	}
+	return nil, incidentGetOutput{Incident: inc}, nil
+}
+
+type incidentTimelineInput struct {
+	IncidentID string `json:"incident_id" jsonschema:"Incident identifier"`
+}
+
+type incidentTimelineOutput struct {
+	Timeline []domain.TimelineEvent `json:"timeline"`
+}
+
+func (s *service) getIncidentTimeline(ctx context.Context, _ *mcp.CallToolRequest, input incidentTimelineInput) (*mcp.CallToolResult, incidentTimelineOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, incidentTimelineOutput{}, errors.New("permission actions.read required")
+	}
+
+	events, err := s.store.GetIncidentTimeline(ctx, input.IncidentID)
+	if err != nil {
+		return nil, incidentTimelineOutput{}, err
+	}
+	return nil, incidentTimelineOutput{Timeline: events}, nil
+}
+
+type autonomyStatusInput struct {
+	Server string `json:"server" jsonschema:"Server name as shown by servers_list"`
+}
+
+type autonomyStatusOutput struct {
+	ServerID     int64               `json:"server_id"`
+	AutonomyMode domain.AutonomyMode `json:"autonomy_mode"`
+}
+
+func (s *service) getAutonomyStatus(ctx context.Context, _ *mcp.CallToolRequest, input autonomyStatusInput) (*mcp.CallToolResult, autonomyStatusOutput, error) {
+	actor := actorForContext(ctx)
+	if !actor.Can("actions.read") {
+		return nil, autonomyStatusOutput{}, errors.New("permission actions.read required")
+	}
+
+	srv, err := s.resolveServer(ctx, input.Server)
+	if err != nil {
+		return nil, autonomyStatusOutput{}, err
+	}
+
+	mode, err := s.store.GetServerAutonomyMode(ctx, srv.ID)
+	if err != nil {
+		mode = domain.AutonomyOff
+	}
+	return nil, autonomyStatusOutput{ServerID: srv.ID, AutonomyMode: mode}, nil
 }

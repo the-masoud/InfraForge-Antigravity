@@ -86,4 +86,13 @@ type AutonomousDecision struct {
 	CreatedAt          time.Time              `json:"created_at"`
 }
 
+type TriggerRule struct {
+	RuleID             string    `json:"rule_id"`
+	Name               string    `json:"name"`
+	IncidentType       string    `json:"incident_type"`
+	ProposedActionType string    `json:"proposed_action_type"`
+	Enabled            bool      `json:"enabled"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
 var ErrIncidentNotFound = errors.New("incident not found")
